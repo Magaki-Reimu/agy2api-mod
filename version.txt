@@ -1,4 +1,4 @@
-full_hash=ca34911693513dabe78527c2caea0ae654723ee9
-short_hash=ca34911
-message=对齐官方 Antigravity Hub 出站报文结构与指纹
-date=2026-11-16 23:16:57 +0800
+full_hash=bd13cde212cd3d28d574ee30e68cbea0b0791349
+short_hash=bd13cde
+message=feat: 显示5小时与周限额双窗口并修正新仓库部署链接
+date=2026-12-01 15:14:17 +0800
