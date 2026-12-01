@@ -644,14 +644,6 @@ npm run build    # Build to dist/ (used in production)
 
 The backend serves the compiled static files under `dist/` directly; no Node.js runtime required.
 
-## 💬 Community
-
-Welcome to join the QQ group for discussion!
-
-**QQ Group: 1083250744**
-
-<img src="qq-group.jpg" width="200" alt="QQ Group QR Code">
-
 ---
 
 ## License and Disclaimer
