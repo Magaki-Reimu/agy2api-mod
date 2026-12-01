@@ -1307,9 +1307,208 @@ async def fetch_available_models() -> List[Dict[str, Any]]:
     return model_list
 
 
+def _safe_remaining_fraction(value: Any) -> float:
+    """安全解析 remainingFraction（0.0 ~ 1.0）。"""
+    if value is None:
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(1.0, num))
+
+
+def _classify_quota_window(
+    window: str,
+    bucket_id: str = "",
+    display_name: str = "",
+    reset_time: str = "",
+) -> str:
+    """规范化配额窗口类型，统一识别 5h（5小时）与 weekly（周限额）。"""
+    combined = f"{window or ''} {bucket_id or ''} {display_name or ''}".lower()
+    if any(k in combined for k in ("5h", "five", "pt5", "5-hour", "5 hour", "session")):
+        return "5h"
+    if any(k in combined for k in ("week", "7d", "p7d")):
+        return "weekly"
+
+    if reset_time:
+        try:
+            reset_dt = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
+            delta_hours = (reset_dt - datetime.now(timezone.utc)).total_seconds() / 3600.0
+            if -1.0 <= delta_hours <= 12.0:
+                return "5h"
+            if delta_hours > 24.0:
+                return "weekly"
+        except Exception:
+            pass
+
+    return (window or "").strip()
+
+
+def _normalize_quota_groups(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """从 retrieveUserQuotaSummary 响应中提取并规范化分组与配额桶。"""
+    raw_groups = data.get("groups")
+    if not raw_groups and isinstance(data.get("response"), dict):
+        raw_groups = data["response"].get("groups")
+
+    quota_groups: List[Dict[str, Any]] = []
+    if isinstance(raw_groups, list) and raw_groups:
+        for g in raw_groups:
+            if not isinstance(g, dict):
+                continue
+            buckets = []
+            for b in g.get("buckets") or []:
+                if not isinstance(b, dict):
+                    continue
+                bucket_id = b.get("bucketId", "")
+                display_name = b.get("displayName", "")
+                reset_time = b.get("resetTime", "")
+                raw_window = b.get("window", "")
+                normalized_window = _classify_quota_window(
+                    raw_window, bucket_id, display_name, reset_time
+                )
+                buckets.append({
+                    "bucketId": bucket_id,
+                    "displayName": display_name,
+                    "window": normalized_window or raw_window,
+                    "resetTime": reset_time,
+                    "remainingFraction": _safe_remaining_fraction(b.get("remainingFraction")),
+                    "description": b.get("description"),
+                })
+            quota_groups.append({
+                "displayName": g.get("displayName", ""),
+                "description": g.get("description"),
+                "buckets": buckets,
+            })
+        return quota_groups
+
+    # 兼容顶层直接返回 buckets 数组的形态
+    raw_buckets = data.get("buckets")
+    if not raw_buckets and isinstance(data.get("response"), dict):
+        raw_buckets = data["response"].get("buckets")
+    if isinstance(raw_buckets, list) and raw_buckets:
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            bucket_id = b.get("bucketId", "")
+            display_name = b.get("displayName", "")
+            reset_time = b.get("resetTime", "")
+            raw_window = b.get("window", "")
+            normalized_window = _classify_quota_window(
+                raw_window, bucket_id, display_name, reset_time
+            )
+            hint = f"{bucket_id} {display_name}".lower()
+            if any(k in hint for k in ("claude", "gpt", "3p")):
+                group_name = "Claude and GPT models"
+            elif "gemini" in hint:
+                group_name = "Gemini models"
+            else:
+                group_name = "Other"
+            grouped.setdefault(group_name, []).append({
+                "bucketId": bucket_id,
+                "displayName": display_name,
+                "window": normalized_window or raw_window,
+                "resetTime": reset_time,
+                "remainingFraction": _safe_remaining_fraction(b.get("remainingFraction")),
+                "description": b.get("description"),
+            })
+        for group_name, buckets in grouped.items():
+            quota_groups.append({
+                "displayName": group_name,
+                "description": None,
+                "buckets": buckets,
+            })
+
+    return quota_groups
+
+
+async def _fetch_5h_buckets_from_models(access_token: str) -> Dict[str, Dict[str, Any]]:
+    """
+    兜底查询 fetchAvailableModels 的模型级 quotaInfo，提取 5 小时短周期窗口额度。
+    仅当 retrieveUserQuotaSummary 未返回 5h 桶时调用，避免额外请求开销。
+    """
+    headers = build_antigravity_headers(access_token, model_name="agent")
+    try:
+        response = await post_async(
+            url=f"{await get_antigravity_api_url()}/v1internal:fetchAvailableModels",
+            json={},
+            headers=headers,
+            timeout=15.0,
+        )
+        if response.status_code != 200:
+            log.debug(
+                f"[ANTIGRAVITY QUOTA] 5h 兜底查询 fetchAvailableModels 失败: {response.status_code}"
+            )
+            return {}
+
+        data = response.json()
+        raw_models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(raw_models, dict):
+            return {}
+
+        now = datetime.now(timezone.utc)
+        candidates: Dict[str, Dict[str, Any]] = {}
+
+        def _update_candidate(key: str, remaining: float, reset_time_raw: str) -> None:
+            existing = candidates.get(key)
+            if (
+                existing is None
+                or remaining < existing["remainingFraction"]
+                or (
+                    remaining == existing["remainingFraction"]
+                    and reset_time_raw
+                    and (not existing["resetTime"] or reset_time_raw < existing["resetTime"])
+                )
+            ):
+                candidates[key] = {
+                    "bucketId": f"{key}-5h-models",
+                    "displayName": "5-hour",
+                    "window": "5h",
+                    "resetTime": reset_time_raw,
+                    "remainingFraction": remaining,
+                    "description": "from fetchAvailableModels",
+                }
+
+        for model_id, model_data in raw_models.items():
+            if not isinstance(model_data, dict) or not _is_listable_model(model_id):
+                continue
+            quota = model_data.get("quotaInfo")
+            if not isinstance(quota, dict):
+                continue
+            reset_time_raw = quota.get("resetTime", "")
+            if not reset_time_raw:
+                continue
+            try:
+                reset_dt = datetime.fromisoformat(reset_time_raw.replace("Z", "+00:00"))
+                delta_hours = (reset_dt - now).total_seconds() / 3600.0
+            except Exception:
+                continue
+            # 仅收录短周期（<= 12 小时重置）的 5h 窗口，避免把免费号 7 天周限额误判为 5h
+            if not (-1.0 <= delta_hours <= 12.0):
+                continue
+
+            remaining = _safe_remaining_fraction(quota.get("remainingFraction"))
+            lower_id = model_id.lower()
+            if "claude" in lower_id or "gpt" in lower_id:
+                _update_candidate("claude", remaining, reset_time_raw)
+            elif "gemini" in lower_id and "image" not in lower_id:
+                _update_candidate("gemini", remaining, reset_time_raw)
+                if "pro" in lower_id:
+                    _update_candidate("gemini_pro", remaining, reset_time_raw)
+                elif "flash" in lower_id:
+                    _update_candidate("gemini_flash", remaining, reset_time_raw)
+
+        return candidates
+    except Exception as e:
+        log.debug(f"[ANTIGRAVITY QUOTA] 5h 兜底查询异常: {e}")
+        return {}
+
+
 async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str, Any]:
     """
-    获取指定凭证的额度信息（使用 retrieveUserQuotaSummary 获取 weekly+5h 分组配额）
+    获取指定凭证的额度信息（使用 retrieveUserQuotaSummary 获取 weekly+5h 分组配额，
+    若上游未返回 5h 窗口则自动尝试从 fetchAvailableModels 补齐短周期额度）
 
     Args:
         access_token: Antigravity 访问令牌
@@ -1364,23 +1563,56 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
         log.debug(f"[ANTIGRAVITY QUOTA] Raw response: {json.dumps(data, ensure_ascii=False)[:500]}")
 
         # 解析分组配额（weekly + 5h 双窗口）
-        quota_groups: List[Dict[str, Any]] = []
-        for g in data.get("groups", []):
-            buckets = []
-            for b in g.get("buckets", []):
-                buckets.append({
-                    "bucketId": b.get("bucketId", ""),
-                    "displayName": b.get("displayName", ""),
-                    "window": b.get("window", ""),
-                    "resetTime": b.get("resetTime", ""),
-                    "remainingFraction": b.get("remainingFraction", 0),
-                    "description": b.get("description"),
-                })
-            quota_groups.append({
-                "displayName": g.get("displayName", ""),
-                "description": g.get("description"),
-                "buckets": buckets,
-            })
+        quota_groups = _normalize_quota_groups(data)
+
+        # 若 retrieveUserQuotaSummary 未返回 5h 桶，兜底从 fetchAvailableModels 补齐 5h 额度
+        has_5h_bucket = any(
+            bucket.get("window") == "5h"
+            for group in quota_groups
+            for bucket in group.get("buckets", [])
+        )
+        source = "retrieveUserQuotaSummary"
+        if not has_5h_bucket:
+            fallback_5h = await _fetch_5h_buckets_from_models(access_token)
+            if fallback_5h:
+                merged_any = False
+                if quota_groups:
+                    for group in quota_groups:
+                        gname = (group.get("displayName") or "").lower()
+                        matched_bucket = None
+                        if "claude" in gname or "gpt" in gname:
+                            matched_bucket = fallback_5h.get("claude")
+                        elif "gemini" in gname:
+                            if "flash" in gname:
+                                matched_bucket = (
+                                    fallback_5h.get("gemini_flash") or fallback_5h.get("gemini")
+                                )
+                            elif "pro" in gname:
+                                matched_bucket = (
+                                    fallback_5h.get("gemini_pro") or fallback_5h.get("gemini")
+                                )
+                            else:
+                                matched_bucket = fallback_5h.get("gemini")
+                        if matched_bucket:
+                            group.setdefault("buckets", []).insert(0, dict(matched_bucket))
+                            merged_any = True
+                else:
+                    if "gemini" in fallback_5h:
+                        quota_groups.append({
+                            "displayName": "Gemini models",
+                            "description": None,
+                            "buckets": [dict(fallback_5h["gemini"])],
+                        })
+                        merged_any = True
+                    if "claude" in fallback_5h:
+                        quota_groups.append({
+                            "displayName": "Claude and GPT models",
+                            "description": None,
+                            "buckets": [dict(fallback_5h["claude"])],
+                        })
+                        merged_any = True
+                if merged_any:
+                    source = "retrieveUserQuotaSummary+fetchAvailableModels"
 
         # 从分组配额中推断账号类型和重置天数
         min_reset_days = None
@@ -1398,8 +1630,13 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
                     except Exception:
                         pass
 
-        # 判断账号类型: 根据 weekly 窗口重置周期推断
-        is_pro = min_reset_days is not None and min_reset_days <= 1
+        # 判断账号类型: 存在 5h 窗口或最短重置周期 <= 1 天视为 Pro
+        has_5h_after_merge = any(
+            bucket.get("window") == "5h"
+            for group in quota_groups
+            for bucket in group.get("buckets", [])
+        )
+        is_pro = has_5h_after_merge or (min_reset_days is not None and min_reset_days <= 1)
         account_tier = "pro" if is_pro else "normal"
 
         # 构建配额映射（从分组数据展开，兼容旧格式）
@@ -1411,6 +1648,7 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
                 remaining = bucket.get("remainingFraction", 0)
                 reset_time = bucket.get("resetTime", "")
                 window = bucket.get("window", "")
+                bucket_key = bucket_id or f"{group_name or 'group'}:{window or 'quota'}"
 
                 # 转换为北京时间
                 reset_time_beijing = 'N/A'
@@ -1427,7 +1665,7 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
                     except Exception as e:
                         log.warning(f"[ANTIGRAVITY QUOTA] Failed to parse reset time: {e}")
 
-                quota_info[bucket_id] = {
+                quota_info[bucket_key] = {
                     "remaining": remaining,
                     "resetTime": reset_time_beijing,
                     "resetTimeRaw": reset_time,
@@ -1436,9 +1674,18 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
                     "group": group_name,
                 }
 
+        group_summary = ", ".join(
+            f"{g.get('displayName') or 'group'}["
+            + ", ".join(
+                f"{b.get('window') or 'unknown'}={round((b.get('remainingFraction') or 0) * 100, 1)}%"
+                for b in g.get("buckets", [])
+            )
+            + "]"
+            for g in quota_groups
+        )
         log.info(
             f"[ANTIGRAVITY QUOTA] 解析到 {len(quota_groups)} 个分组, "
-            f"{len(quota_info)} 个配额桶, tier={account_tier}"
+            f"{len(quota_info)} 个配额桶, tier={account_tier}, source={source}: {group_summary}"
         )
         return {
             "success": True,
@@ -1447,7 +1694,7 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
             "accountTier": account_tier,
             "isPro": is_pro,
             "quotaGroups": quota_groups,
-            "source": "retrieveUserQuotaSummary",
+            "source": source,
         }
     except Exception as e:
         log.error(f"[ANTIGRAVITY QUOTA] Failed to fetch quota: {e}")

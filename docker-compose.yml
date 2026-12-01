@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   agy2api:
-    image: ghcr.io/su-kaka/agy2api:latest
+    image: ghcr.io/magaki-reimu/agy2api-mod:latest
     container_name: agy2api
     restart: unless-stopped
     network_mode: host

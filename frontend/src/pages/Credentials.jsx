@@ -38,7 +38,7 @@ export default function Credentials() {
   const [now, setNow] = useState(Date.now() / 1000);
   // 额度预览相关状态
   const [quotaModal, setQuotaModal] = useState(null); // { email } 额度弹窗
-  const [quotaCache, setQuotaCache] = useState({}); // 缓存额度数据 { email: { claude, gemini } | { error } }
+  const [quotaCache, setQuotaCache] = useState({}); // 缓存额度数据 { email: { groups, accountTier, isPro } | { error } }
   // 支持模型弹窗状态
   const [modelsModal, setModelsModal] = useState(null); // { email, models: [] }
 
@@ -203,8 +203,8 @@ export default function Credentials() {
     try {
       const res = await api.get(`/creds/quota/${encodeURIComponent(email)}`);
       if (res.data.success) {
-        const aggregated = aggregateQuota(res.data.quotaGroups || []);
-        setQuotaCache((prev) => ({ ...prev, [email]: aggregated }));
+        const parsed = parseQuotaData(res.data);
+        setQuotaCache((prev) => ({ ...prev, [email]: parsed }));
       } else {
         setQuotaCache((prev) => ({ ...prev, [email]: { error: res.data.error || "获取额度失败" } }));
       }
@@ -218,48 +218,201 @@ export default function Credentials() {
     }
   };
 
-  // 聚合额度分组 -> Claude / Gemini 各自的剩余百分比（多组取平均，组内取 weekly/5h 较小值）
-  const aggregateQuota = (groups) => {
-    const result = {
-      claude: { remaining: 0, count: 0, resetTime: "" },
-      gemini: { remaining: 0, count: 0, resetTime: "" },
-    };
+  // 格式化分组显示名与主题色
+  const formatQuotaGroupMeta = (rawName) => {
+    const trimmed = (rawName || "").trim();
+    const lower = trimmed.toLowerCase();
+    let label = trimmed || "其他";
+    if (lower === "gemini models" || lower === "gemini") {
+      label = "Gemini";
+    } else if (lower.includes("claude") && lower.includes("gpt")) {
+      label = "Claude / GPT";
+    } else if (lower === "claude" || lower === "claude models") {
+      label = "Claude";
+    }
 
-    groups.forEach((group) => {
-      const name = (group.displayName || "").toLowerCase();
-      const target = name.includes("claude") ? result.claude : result.gemini;
-      target.count += 1;
+    if (lower.includes("claude") || lower.includes("gpt") || lower.includes("3p")) {
+      return { label, titleClass: "text-purple-400", dotClass: "bg-purple-400", sortOrder: 0 };
+    }
+    if (lower.includes("gemini")) {
+      return { label, titleClass: "text-cyan-400", dotClass: "bg-cyan-400", sortOrder: 1 };
+    }
+    return { label, titleClass: "text-emerald-400", dotClass: "bg-emerald-400", sortOrder: 2 };
+  };
 
-      // 每组取 weekly / 5h 中较小的 remainingFraction（短板效应）
-      let minPct = null;
-      let minResetTime = "";
-      (group.buckets || []).forEach((bucket) => {
-        const pct = (bucket.remainingFraction || 0) * 100;
-        if (minPct === null || pct < minPct) {
-          minPct = pct;
-          minResetTime = bucket.resetTime || "";
+  // 识别配额时间窗口：5小时额度 / 周限额
+  const classifyQuotaWindow = (bucket) => {
+    const hint = `${bucket.window || ""} ${bucket.bucketId || ""} ${bucket.displayName || ""}`.toLowerCase();
+    if (
+      hint.includes("5h") ||
+      hint.includes("five") ||
+      hint.includes("pt5") ||
+      hint.includes("5-hour") ||
+      hint.includes("5 hour") ||
+      hint.includes("session")
+    ) {
+      return {
+        type: "5h",
+        label: "5小时额度",
+        badgeClass: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+        order: 0,
+      };
+    }
+    if (hint.includes("week") || hint.includes("7d") || hint.includes("p7d")) {
+      return {
+        type: "weekly",
+        label: "周限额",
+        badgeClass: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+        order: 1,
+      };
+    }
+
+    // 兜底：根据 resetTime 距今时长推断
+    if (bucket.resetTime) {
+      const ts = Date.parse(bucket.resetTime);
+      if (!Number.isNaN(ts)) {
+        const diffHours = (ts - Date.now()) / 3600000;
+        if (diffHours >= -1 && diffHours <= 12) {
+          return {
+            type: "5h",
+            label: "5小时额度",
+            badgeClass: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+            order: 0,
+          };
         }
-      });
-
-      if (minPct !== null) {
-        target.remaining += Math.round(minPct * 10) / 10;
-        if (!target.resetTime && minResetTime) {
-          try {
-            target.resetTime = new Date(minResetTime).toLocaleString("zh-CN");
-          } catch {
-            target.resetTime = minResetTime;
-          }
+        if (diffHours > 24) {
+          return {
+            type: "weekly",
+            label: "周限额",
+            badgeClass: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+            order: 1,
+          };
         }
       }
-    });
+    }
 
-    // 多组时取平均值
-    if (result.claude.count > 1)
-      result.claude.remaining = Math.round(result.claude.remaining / result.claude.count);
-    if (result.gemini.count > 1)
-      result.gemini.remaining = Math.round(result.gemini.remaining / result.gemini.count);
+    return {
+      type: "other",
+      label: bucket.displayName || bucket.window || "额度",
+      badgeClass: "bg-dark-600/80 text-gray-300 border-dark-500",
+      order: 2,
+    };
+  };
 
-    return result;
+  // 格式化单个桶的重置时间（本地短日期 + 倒计时）
+  const formatQuotaResetInfo = (resetTimeRaw) => {
+    if (!resetTimeRaw || resetTimeRaw === "N/A") {
+      return { exact: "", relative: "" };
+    }
+    const ts = Date.parse(resetTimeRaw);
+    if (Number.isNaN(ts)) {
+      return { exact: String(resetTimeRaw), relative: "" };
+    }
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, "0");
+    const exact = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+    const diffMs = ts - Date.now();
+    let relative = "";
+    if (diffMs > 0) {
+      const totalMinutes = Math.floor(diffMs / 60000);
+      const days = Math.floor(totalMinutes / (60 * 24));
+      const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+      const minutes = totalMinutes % 60;
+      if (days > 0) {
+        relative = hours > 0 ? `${days}天${hours}小时后` : `${days}天后`;
+      } else if (hours > 0) {
+        relative = minutes > 0 ? `${hours}小时${minutes}分后` : `${hours}小时后`;
+      } else if (minutes > 0) {
+        relative = `${minutes}分钟后`;
+      } else {
+        relative = "即将重置";
+      }
+    }
+    return { exact, relative };
+  };
+
+  // 解析配额响应：保留每组的 5小时额度 与 周限额 双窗口
+  const parseQuotaData = (data) => {
+    const rawGroups = Array.isArray(data?.quotaGroups) ? data.quotaGroups : [];
+    const groups = [];
+
+    if (rawGroups.length > 0) {
+      rawGroups.forEach((group, gIdx) => {
+        const meta = formatQuotaGroupMeta(group.displayName);
+        const buckets = (group.buckets || []).map((bucket, bIdx) => {
+          const win = classifyQuotaWindow(bucket);
+          const pct = Math.max(
+            0,
+            Math.min(100, Math.round((Number(bucket.remainingFraction ?? 0) * 100) * 10) / 10)
+          );
+          return {
+            key: bucket.bucketId || `${gIdx}-${win.type}-${bIdx}`,
+            windowType: win.type,
+            windowLabel: win.label,
+            badgeClass: win.badgeClass,
+            order: win.order,
+            remaining: pct,
+            resetInfo: formatQuotaResetInfo(bucket.resetTime),
+          };
+        });
+
+        if (buckets.length > 0) {
+          buckets.sort((a, b) => a.order - b.order);
+          groups.push({
+            key: `${meta.label}-${gIdx}`,
+            ...meta,
+            buckets,
+          });
+        }
+      });
+    } else if (data?.models && typeof data.models === "object") {
+      // 兼容旧版或仅返回 models 映射的响应
+      const groupedMap = new Map();
+      Object.entries(data.models).forEach(([modelKey, info], idx) => {
+        if (!info || typeof info !== "object") return;
+        const groupName = info.group || (modelKey.toLowerCase().includes("claude") ? "Claude / GPT" : "Gemini");
+        if (!groupedMap.has(groupName)) groupedMap.set(groupName, []);
+        const win = classifyQuotaWindow({
+          window: info.window,
+          bucketId: modelKey,
+          displayName: info.window || modelKey,
+          resetTime: info.resetTimeRaw || info.resetTime,
+        });
+        const pct = Math.max(
+          0,
+          Math.min(100, Math.round((Number(info.remaining ?? 0) * 100) * 10) / 10)
+        );
+        groupedMap.get(groupName).push({
+          key: `${modelKey}-${idx}`,
+          windowType: win.type,
+          windowLabel: win.label,
+          badgeClass: win.badgeClass,
+          order: win.order,
+          remaining: pct,
+          resetInfo: formatQuotaResetInfo(info.resetTimeRaw || info.resetTime),
+        });
+      });
+
+      let gIdx = 0;
+      groupedMap.forEach((buckets, groupName) => {
+        const meta = formatQuotaGroupMeta(groupName);
+        buckets.sort((a, b) => a.order - b.order);
+        groups.push({
+          key: `${meta.label}-${gIdx++}`,
+          ...meta,
+          buckets,
+        });
+      });
+    }
+
+    groups.sort((a, b) => a.sortOrder - b.sortOrder);
+    return {
+      groups,
+      accountTier: data?.accountTier || "",
+      isPro: Boolean(data?.isPro),
+      source: data?.source || "",
+    };
   };
 
   // 额度进度条颜色
@@ -786,49 +939,56 @@ export default function Credentials() {
             <div className="text-center py-4 text-red-400">{quotaCache[quotaModal.email].error}</div>
           ) : quotaCache[quotaModal.email] ? (
             <div className="space-y-3">
-              {quotaCache[quotaModal.email].claude?.count > 0 && (
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-purple-400 text-sm">Claude</span>
-                    <span className={`text-sm font-medium ${getQuotaColor(quotaCache[quotaModal.email].claude.remaining).text}`}>
-                      {quotaCache[quotaModal.email].claude.remaining.toFixed(1)}%
-                    </span>
+              {quotaCache[quotaModal.email].groups?.length > 0 ? (
+                quotaCache[quotaModal.email].groups.map((group) => (
+                  <div
+                    key={group.key}
+                    className="rounded-lg bg-dark-800/80 border border-dark-700 p-3 space-y-2.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full flex-shrink-0 ${group.dotClass}`} />
+                      <span className={`text-sm font-medium ${group.titleClass}`}>{group.label}</span>
+                    </div>
+                    <div className="space-y-2.5">
+                      {group.buckets.map((bucket) => {
+                        const color = getQuotaColor(bucket.remaining);
+                        return (
+                          <div key={bucket.key} className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`text-[11px] px-1.5 py-0.5 rounded border whitespace-nowrap flex-shrink-0 ${bucket.badgeClass}`}
+                                >
+                                  {bucket.windowLabel}
+                                </span>
+                                {bucket.resetInfo?.exact && (
+                                  <span
+                                    className="text-[11px] text-gray-400 truncate whitespace-nowrap"
+                                    title={`重置时间: ${bucket.resetInfo.exact}${bucket.resetInfo.relative ? ` (${bucket.resetInfo.relative})` : ""}`}
+                                  >
+                                    重置 {bucket.resetInfo.exact}
+                                    {bucket.resetInfo.relative ? ` (${bucket.resetInfo.relative})` : ""}
+                                  </span>
+                                )}
+                              </div>
+                              <span className={`text-sm font-semibold tabular-nums flex-shrink-0 ${color.text}`}>
+                                {bucket.remaining.toFixed(1)}%
+                              </span>
+                            </div>
+                            <div className="bg-dark-600 rounded-full h-2 overflow-hidden">
+                              <div
+                                className={`h-2 rounded-full transition-all ${color.bar}`}
+                                style={{ width: `${Math.min(bucket.remaining, 100)}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <div className="bg-dark-600 rounded-full h-2">
-                    <div
-                      className={`h-2 rounded-full ${getQuotaColor(quotaCache[quotaModal.email].claude.remaining).bar}`}
-                      style={{ width: `${Math.min(quotaCache[quotaModal.email].claude.remaining, 100)}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-              {quotaCache[quotaModal.email].gemini?.count > 0 && (
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-cyan-400 text-sm">Gemini</span>
-                    <span className={`text-sm font-medium ${getQuotaColor(quotaCache[quotaModal.email].gemini.remaining).text}`}>
-                      {quotaCache[quotaModal.email].gemini.remaining.toFixed(1)}%
-                    </span>
-                  </div>
-                  <div className="bg-dark-600 rounded-full h-2">
-                    <div
-                      className={`h-2 rounded-full ${getQuotaColor(quotaCache[quotaModal.email].gemini.remaining).bar}`}
-                      style={{ width: `${Math.min(quotaCache[quotaModal.email].gemini.remaining, 100)}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-              {!quotaCache[quotaModal.email].claude?.count &&
-                !quotaCache[quotaModal.email].gemini?.count && (
-                  <div className="text-center py-3 text-gray-500">暂无额度数据</div>
-                )}
-              {(quotaCache[quotaModal.email].claude?.resetTime ||
-                quotaCache[quotaModal.email].gemini?.resetTime) && (
-                <div className="text-xs text-gray-500 text-right pt-1">
-                  重置:{" "}
-                  {quotaCache[quotaModal.email].claude?.resetTime ||
-                    quotaCache[quotaModal.email].gemini?.resetTime}
-                </div>
+                ))
+              ) : (
+                <div className="text-center py-3 text-gray-500">暂无额度数据</div>
               )}
               <button
                 onClick={() => openQuotaModal(quotaModal.email)}

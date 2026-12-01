@@ -1,4 +1,4 @@
-# 检测是否为管理员
+﻿# 检测是否为管理员
 $IsElevated = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).
     IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -24,7 +24,7 @@ elseif (Test-Path -LiteralPath "./agy2api/web.py") {
     Set-Location ./agy2api
 }
 else {
-    git clone https://github.com/su-kaka/agy2api.git
+    git clone https://github.com/Magaki-Reimu/agy2api-mod.git agy2api
     Set-Location ./agy2api
 }
 # Create relocatable virtual environment to ensure portability

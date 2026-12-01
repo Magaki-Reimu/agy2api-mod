@@ -137,7 +137,7 @@ elif [ -f "./agy2api/web.py" ]; then
     cd ./agy2api
 else
     echo "克隆项目仓库..."
-    git clone https://github.com/su-kaka/agy2api.git
+    git clone https://github.com/Magaki-Reimu/agy2api-mod.git agy2api
     cd ./agy2api
 fi
 
