@@ -41,6 +41,8 @@ export default function Credentials() {
   const [quotaCache, setQuotaCache] = useState({}); // 缓存额度数据 { email: { groups, accountTier, isPro } | { error } }
   // 支持模型弹窗状态
   const [modelsModal, setModelsModal] = useState(null); // { email, models: [] }
+  // 批量/一键检验状态: "batch" | "all" | null
+  const [verifyingMode, setVerifyingMode] = useState(null);
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now() / 1000), 1000);
@@ -105,16 +107,43 @@ export default function Credentials() {
   const doBatchAction = async (action) => {
     if (selected.size === 0) return;
     setBusy("__batch__", true);
+    if (action === "verify") setVerifyingMode("batch");
     try {
-      const res = await api.post("/creds/batch-action", {
-        action,
-        emails: Array.from(selected),
-      });
+      const timeout = action === "verify" || action === "refresh_models" ? 600000 : 120000;
+      const res = await api.post(
+        "/creds/batch-action",
+        {
+          action,
+          emails: Array.from(selected),
+        },
+        { timeout }
+      );
       showMessage(res.data.errors?.length ? "error" : "success", res.data.message);
       fetchCreds();
     } catch (err) {
       showMessage("error", err.response?.data?.detail || "批量操作失败");
     } finally {
+      setVerifyingMode(null);
+      setBusy("__batch__", false);
+    }
+  };
+
+  const verifyAllCredentials = async () => {
+    if (stats.total === 0) return;
+    setBusy("__batch__", true);
+    setVerifyingMode("all");
+    try {
+      const res = await api.post("/creds/verify-all", null, { timeout: 600000 });
+      showMessage(
+        res.data.errors?.length ? "error" : "success",
+        res.data.message,
+        res.data.errors?.length ? "一键检验完成（含失败项）" : "一键检验完成"
+      );
+      fetchCreds();
+    } catch (err) {
+      showMessage("error", err.response?.data?.detail || "一键检验失败", "一键检验失败");
+    } finally {
+      setVerifyingMode(null);
       setBusy("__batch__", false);
     }
   };
@@ -549,6 +578,19 @@ export default function Credentials() {
           刷新状态
         </button>
         <button
+          onClick={verifyAllCredentials}
+          disabled={busyFiles.has("__batch__") || stats.total === 0}
+          className="btn btn-secondary text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5 disabled:opacity-40"
+          title="一键检验全部凭证（更新 Project ID / Tier / 模型列表，不强制开启已禁用凭证）"
+        >
+          {verifyingMode === "all" ? (
+            <Loader2 size={15} className="animate-spin" />
+          ) : (
+            <Shield size={15} />
+          )}
+          {verifyingMode === "all" ? "正在检验..." : "一键检验全部"}
+        </button>
+        <button
           onClick={downloadAll}
           disabled={busyFiles.has("__batch__")}
           className="btn btn-secondary text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5"
@@ -657,6 +699,15 @@ export default function Credentials() {
               className="btn btn-secondary text-xs px-3 py-1.5 disabled:opacity-40"
             >
               批量禁用
+            </button>
+            <button
+              onClick={() => doBatchAction("verify")}
+              disabled={selected.size === 0 || busyFiles.has("__batch__")}
+              className="btn btn-secondary text-xs px-3 py-1.5 disabled:opacity-40 flex items-center gap-1"
+              title="批量检验所选凭证（不强制开启已禁用凭证）"
+            >
+              {verifyingMode === "batch" && <Loader2 size={12} className="animate-spin" />}
+              {verifyingMode === "batch" ? "检验中..." : "批量检验"}
             </button>
             <button
               onClick={() => doBatchAction("refresh_models")}

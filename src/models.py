@@ -241,7 +241,7 @@ class CredFileActionRequest(BaseModel):
 
 
 class CredFileBatchActionRequest(BaseModel):
-    action: str  # "enable", "disable", "delete"
+    action: str  # "enable", "disable", "delete", "refresh_models", "verify"
     emails: List[str]
 
 

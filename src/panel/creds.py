@@ -418,8 +418,11 @@ async def download_all_creds_common() -> Response:
     )
 
 
-async def verify_credential_project_common(email: str) -> JSONResponse:
-    """验证并重新获取凭证的 project id / tier"""
+VERIFY_CONCURRENCY = 10
+
+
+async def _verify_single_credential(email: str) -> Dict[str, Any]:
+    """验证单个凭证并重新获取 project id / tier 及支持模型列表（保留原启用/禁用状态）"""
 
     database = await get_database()
 
@@ -429,7 +432,11 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
 
     credentials = Credentials.from_dict(credential_data)
 
-    token_refreshed = await credentials.refresh_if_needed()
+    if not credentials.access_token:
+        await credentials.refresh()
+        token_refreshed = True
+    else:
+        token_refreshed = await credentials.refresh_if_needed()
 
     if token_refreshed:
         log.info(f"Token已自动刷新: {email}")
@@ -469,9 +476,10 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
 
     await database.store_credential(email, credential_data)
 
+    # 保留原有的 disabled 状态，不在检验后强制启用凭证
     state_update = {
-        "disabled": False,
         "error_codes": [],
+        "error_messages": {},
         "tier": subscription_tier,
         "project_id": project_id,
         "supported_models": supported_models,
@@ -484,14 +492,83 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
         f"Models: {len(supported_models)}"
     )
 
-    return JSONResponse(content={
+    return {
         "success": True,
         "email": email,
         "project_id": project_id,
         "subscription_tier": subscription_tier,
         "supported_models": supported_models,
-        "message": "检验成功！已解除禁用状态、清除错误码并同步模型列表",
-    })
+        "message": "检验成功！已清除错误码并同步模型列表",
+    }
+
+
+async def verify_credential_project_common(email: str) -> JSONResponse:
+    """验证并重新获取凭证的 project id / tier"""
+    result = await _verify_single_credential(email)
+    return JSONResponse(content=result)
+
+
+async def batch_verify_credentials_common(emails: List[str]) -> Dict[str, Any]:
+    """并发批量检验多个凭证（保留各凭证原有的启用/禁用状态）"""
+    if not emails:
+        return {
+            "success_count": 0,
+            "fail_count": 0,
+            "total_count": 0,
+            "results": [],
+            "errors": [],
+            "message": "没有需要检验的凭证",
+        }
+
+    semaphore = asyncio.Semaphore(VERIFY_CONCURRENCY)
+
+    async def _verify_one(email: str) -> Dict[str, Any]:
+        async with semaphore:
+            try:
+                res = await _verify_single_credential(email)
+                return {
+                    "email": email,
+                    "success": True,
+                    "project_id": res["project_id"],
+                    "subscription_tier": res["subscription_tier"],
+                    "model_count": len(res.get("supported_models") or []),
+                }
+            except HTTPException as he:
+                log.warning(f"批量检验凭证失败 {email}: {he.detail}")
+                return {
+                    "email": email,
+                    "success": False,
+                    "error": str(he.detail),
+                }
+            except Exception as e:
+                log.error(f"批量检验凭证异常 {email}: {e}")
+                return {
+                    "email": email,
+                    "success": False,
+                    "error": str(e)[:200],
+                }
+
+    log.info(f"开始并发批量检验 {len(emails)} 个凭证 (并发度={VERIFY_CONCURRENCY})...")
+    results = await asyncio.gather(*[_verify_one(email) for email in emails])
+
+    success_count = sum(1 for r in results if r["success"])
+    fail_count = len(results) - success_count
+    errors = [f"{r['email']}: {r['error']}" for r in results if not r["success"]]
+
+    result_message = f"批量检验完成：成功 {success_count}/{len(emails)} 个凭证"
+    if fail_count > 0:
+        result_message += f"，失败 {fail_count} 个\n错误详情:\n" + "\n".join(errors)
+
+    log.info(f"批量检验完成: 成功 {success_count}/{len(emails)}, 失败 {fail_count}")
+
+    return {
+        "success_count": success_count,
+        "fail_count": fail_count,
+        "total_count": len(emails),
+        "results": results,
+        "errors": errors,
+        "message": result_message,
+    }
 
 
 # =============================================================================
@@ -583,7 +660,7 @@ async def creds_action(
 async def creds_batch_action(
     request: CredFileBatchActionRequest,
     token: str = Depends(verify_panel_token)):
-    """批量对凭证执行操作（启用/禁用/删除）"""
+    """批量对凭证执行操作（启用/禁用/删除/刷新模型/检验）"""
     try:
 
         action = request.action
@@ -593,6 +670,10 @@ async def creds_batch_action(
             raise HTTPException(status_code=400, detail="凭证列表不能为空")
 
         log.info(f"对 {len(emails)} 个凭证执行批量操作 '{action}'")
+
+        if action == "verify":
+            verify_result = await batch_verify_credentials_common(emails)
+            return JSONResponse(content=verify_result)
 
         success_count = 0
         errors = []
@@ -696,11 +777,29 @@ async def download_all_creds(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/verify-all")
+async def verify_all_credentials(
+    token: str = Depends(verify_panel_token)):
+    """一键批量检验全部凭证（重新获取 Project ID / Tier 并同步模型列表，保留原启用/禁用状态）"""
+    try:
+        database = await get_database()
+        emails = await database.list_credentials()
+        if not emails:
+            raise HTTPException(status_code=404, detail="没有找到可检验的凭证")
+        result = await batch_verify_credentials_common(emails)
+        return JSONResponse(content=result)
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.error(f"一键检验全部凭证失败: {e}")
+        raise HTTPException(status_code=500, detail=f"一键检验失败: {str(e)}")
+
+
 @router.post("/verify-project/{email}")
 async def verify_credential_project(
     email: str,
     token: str = Depends(verify_panel_token)):
-    """检验凭证（重新获取 Project ID / Tier，可修复 403）"""
+    """检验凭证（重新获取 Project ID / Tier，可修复 403，保留原启用/禁用状态）"""
     try:
         return await verify_credential_project_common(email)
     except HTTPException:
