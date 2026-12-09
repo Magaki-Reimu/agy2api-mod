@@ -1,4 +1,4 @@
-full_hash=d23ca4c9a9024d2399c7062c0b9b38b51e5e6283
-short_hash=d23ca4c
-message=feat: 检验凭证保留原启用禁用状态并新增批量及一键检验功能
-date=2026-12-02 19:13:30 +0800
+full_hash=9c8ee472e55a48872af0eec5297a1b93a9568867
+short_hash=9c8ee47
+message=fix: 对齐 Antigravity Hub 2.37.0 协议修复新凭证 403 与老凭证 500
+date=2026-12-09 16:45:04 +0800
