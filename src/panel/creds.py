@@ -36,12 +36,14 @@ from src.api.antigravity import (
     build_antigravity_headers,
     fetch_credential_models,
     refresh_credential_models,
+    wrap_cli_request,
 )
 from src.httpx_client import post_async
 from src.google_oauth_api import (
     Credentials,
     fetch_project_id_and_tier,
     get_user_email,
+    normalize_project_id,
 )
 from config import get_antigravity_api_url
 
@@ -71,7 +73,8 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
 
         email = (data.get("email") or "").strip().lower() or None
         tier = (data.get("tier") or "").strip().lower() or None
-        project_id = (data.get("project_id") or "").strip() or None
+        # 过滤旧版本写入的占位符（如 aicode-consumers），强制触发真实 project_id 发现
+        project_id = normalize_project_id(data.get("project_id")) or None
         access_token = (str(data.get("access_token") or "")).strip()
         expiry = (str(data.get("expiry") or "")).strip()
 
@@ -129,17 +132,20 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
             except Exception as e:
                 log.warning(f"自动获取 project_id/tier 失败: {e}")
 
-        # project_id 获取失败时回退为 aicode-consumers，避免空值入库
+        # 不再写入伪造占位符 aicode-consumers；获取失败时留空并在运行时自动重试发现
+        project_id = normalize_project_id(project_id)
         if not project_id:
-            log.warning(f"导入凭证 {email}: project_id 获取失败，使用回退值 aicode-consumers")
-            project_id = "aicode-consumers"
+            log.warning(f"导入凭证 {email}: project_id 获取失败，留空待后续检验/调用时自动发现")
 
         # 获取凭证支持的模型列表（若导入JSON中自带有效列表则优先复用，否则请求API获取）
         supported_models = data.get("supported_models")
         if not isinstance(supported_models, list) or not supported_models:
             supported_models = []
             try:
-                fetched_models = await fetch_credential_models(creds.access_token)
+                fetched_models = await fetch_credential_models(
+                    creds.access_token,
+                    project_id=project_id,
+                )
                 if fetched_models is not None:
                     supported_models = fetched_models
             except Exception as e:
@@ -443,6 +449,9 @@ async def _verify_single_credential(email: str) -> Dict[str, Any]:
         credential_data = credentials.to_dict()
         await database.store_credential(email, credential_data)
 
+    # 读取旧状态，避免临时网络错误覆盖已有的有效 project_id / tier
+    old_state = await database.get_credential_state(email)
+
     # 重新获取 project id / tier
     api_base_url = await get_antigravity_api_url()
     project_id, subscription_tier = await fetch_project_id_and_tier(
@@ -451,13 +460,19 @@ async def _verify_single_credential(email: str) -> Dict[str, Any]:
         api_base_url=api_base_url,
     )
 
-    # project_id 获取失败时回退，避免空值入库
+    project_id = normalize_project_id(project_id)
     if not project_id:
-        log.warning(f"校验凭证 {email}: project_id 获取失败，使用回退值 aicode-consumers")
-        project_id = "aicode-consumers"
+        preserved_pid = (
+            normalize_project_id(old_state.get("project_id"))
+            or normalize_project_id(credential_data.get("project_id"))
+        )
+        if preserved_pid:
+            project_id = preserved_pid
+            log.warning(f"校验凭证 {email}: project_id 重新拉取失败，保留已有有效值 {project_id}")
+        else:
+            log.warning(f"校验凭证 {email}: project_id 获取失败（不再写入伪造占位符 aicode-consumers）")
 
     # tier 获取失败时保留数据库原值，不覆盖为 None
-    old_state = await database.get_credential_state(email)
     if not subscription_tier:
         subscription_tier = old_state.get("tier") or "pro"
         log.warning(f"校验凭证 {email}: tier 获取失败，保留原值 {subscription_tier}")
@@ -465,7 +480,10 @@ async def _verify_single_credential(email: str) -> Dict[str, Any]:
     # 同步刷新该凭证支持的模型列表
     supported_models = old_state.get("supported_models", [])
     try:
-        fetched_models = await fetch_credential_models(credentials.access_token)
+        fetched_models = await fetch_credential_models(
+            credentials.access_token,
+            project_id=project_id,
+        )
         if fetched_models is not None:
             supported_models = fetched_models
     except Exception as e:
@@ -943,24 +961,65 @@ async def test_credential(
         if not access_token:
             raise HTTPException(status_code=400, detail="凭证中没有访问令牌")
 
-        project_id = credential_data.get("project_id", "")
-        if not project_id:
-            raise HTTPException(status_code=400, detail="凭证中没有项目ID")
-
-        test_model = "gemini-2.5-flash-lite"
-
         api_base_url = await get_antigravity_api_url()
-        headers = build_antigravity_headers(access_token)
+        project_id = normalize_project_id(credential_data.get("project_id"))
+        if not project_id:
+            try:
+                discovered_pid, discovered_tier = await fetch_project_id_and_tier(
+                    access_token=access_token,
+                    user_agent=ANTIGRAVITY_USER_AGENT,
+                    api_base_url=api_base_url,
+                )
+                project_id = normalize_project_id(discovered_pid)
+                if project_id:
+                    credential_data["project_id"] = project_id
+                    await database.store_credential(email, credential_data)
+                    state_patch: Dict[str, Any] = {"project_id": project_id}
+                    if discovered_tier:
+                        state_patch["tier"] = discovered_tier
+                    await database.update_credential_state(email, state_patch)
+            except Exception as e:
+                log.warning(f"测试凭证 {email} 自动补齐 project_id 失败: {e}")
+
+        # 优先挑选该凭证支持列表中的轻量非生图模型，避免硬编码已下线或无权限的模型
+        state = await database.get_credential_state(email)
+        supported_models = state.get("supported_models") or []
+        preferred_models = (
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-3-flash",
+            "gemini-2.5-pro",
+        )
+        test_model = ""
+        for candidate in preferred_models:
+            if candidate in supported_models:
+                test_model = candidate
+                break
+        if not test_model:
+            for candidate in supported_models:
+                if isinstance(candidate, str) and "image" not in candidate.lower():
+                    test_model = candidate
+                    break
+        if not test_model:
+            test_model = "gemini-2.5-flash"
+
+        headers = build_antigravity_headers(access_token, model_name=test_model)
+        test_payload, _ = await wrap_cli_request(
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            test_model,
+            project_id,
+            credential_scope=email,
+        )
+        lowered_model = test_model.lower()
+        endpoint_path = (
+            "/v1internal:streamGenerateContent?alt=sse"
+            if ("claude" in lowered_model or "gemini-3-pro" in lowered_model)
+            else "/v1internal:generateContent"
+        )
 
         response = await post_async(
-            url=f"{api_base_url}/v1internal:generateContent",
-            json={
-                "model": test_model,
-                "project": project_id,
-                "request": {
-                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
-                }
-            },
+            url=f"{api_base_url}{endpoint_path}",
+            json=test_payload,
             headers=headers,
             timeout=30.0
         )

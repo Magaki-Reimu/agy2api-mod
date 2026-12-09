@@ -2,21 +2,66 @@
 Google OAuth2 认证模块
 """
 
-import time
 import asyncio
+import base64
+import hashlib
+import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import jwt
 
 from config import (
     get_googleapis_proxy_url,
     get_oauth_proxy_url,
+    normalize_antigravity_api_url,
 )
 from log import log
 
 from src.httpx_client import get_async, post_async
+from src.utils import (
+    ANTIGRAVITY_CLIENT_ID,
+    ANTIGRAVITY_CLIENT_SECRET,
+    ANTIGRAVITY_USER_AGENT,
+)
+
+# 占位符 / 非真实 GCP project_id 集合（不可发往上游或视为有效 project_id）
+_PLACEHOLDER_PROJECT_IDS = frozenset({
+    "outside-of-project",
+    "default-cli-project",
+    "agy-sobi-project",
+    "aicode-consumers",
+})
+
+_ONBOARD_POLL_INTERVAL_SECONDS = 1.0
+_ONBOARD_MAX_POLL_ATTEMPTS = 30
+_ONBOARD_OPERATION_TIMEOUT_SECONDS = 30.0
+_LOAD_CODE_ASSIST_MODE_FULL = "FULL_ELIGIBILITY_CHECK"
+
+
+def normalize_project_id(raw: Any) -> str:
+    """规范化 GCP project_id：支持字符串或 {"id": "..."} 对象，剔除 projects/ 前缀与无效占位符。"""
+    if isinstance(raw, dict):
+        raw = raw.get("id")
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip()
+    if not value:
+        return ""
+    if value.lower().startswith("projects/"):
+        value = value[len("projects/"):].strip()
+    if not value or value.lower() in _PLACEHOLDER_PROJECT_IDS:
+        return ""
+    if any(ch == "/" or ch.isspace() or ord(ch) < 32 for ch in value):
+        return ""
+    return value
+
+
+def is_valid_project_id(raw: Any) -> bool:
+    """判断 project_id 是否为真实有效的 GCP project_id（非空且非占位符）。"""
+    return bool(normalize_project_id(raw))
 
 
 class TokenError(Exception):
@@ -74,8 +119,8 @@ class Credentials:
             raise TokenError("无刷新令牌")
 
         data = {
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
+            "client_id": self.client_id or ANTIGRAVITY_CLIENT_ID,
+            "client_secret": self.client_secret or ANTIGRAVITY_CLIENT_SECRET,
             "refresh_token": self.refresh_token,
             "grant_type": "refresh_token",
         }
@@ -166,7 +211,7 @@ class Credentials:
 
 
 class Flow:
-    """OAuth流程类"""
+    """OAuth流程类（支持 v2 端点与 RFC 7636 PKCE S256）"""
 
     def __init__(
         self, client_id: str, client_secret: str, scopes: List[str], redirect_uri: str = None
@@ -179,7 +224,13 @@ class Flow:
         # 反代配置将在使用时异步获取
         self.oauth_base_url = None
         self.token_endpoint = None
-        self.auth_endpoint = "https://accounts.google.com/o/oauth2/auth"
+        self.auth_endpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+
+        # 生成 PKCE S256 verifier / challenge（对齐 CLIProxyAPI v8.1.18）
+        verifier_bytes = secrets.token_bytes(64)
+        self.code_verifier = base64.urlsafe_b64encode(verifier_bytes).rstrip(b"=").decode("ascii")
+        digest = hashlib.sha256(self.code_verifier.encode("ascii")).digest()
+        self.code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
         self.credentials: Optional[Credentials] = None
 
@@ -192,7 +243,8 @@ class Flow:
             "response_type": "code",
             "access_type": "offline",
             "prompt": "consent",
-            "include_granted_scopes": "true",
+            "code_challenge": self.code_challenge,
+            "code_challenge_method": "S256",
         }
 
         if state:
@@ -210,6 +262,8 @@ class Flow:
             "code": code,
             "grant_type": "authorization_code",
         }
+        if self.code_verifier:
+            data["code_verifier"] = self.code_verifier
 
         try:
             oauth_base_url = await get_oauth_proxy_url()
@@ -333,9 +387,13 @@ async def get_user_info(credentials: Credentials) -> Optional[Dict[str, Any]]:
 
     try:
         googleapis_base_url = await get_googleapis_proxy_url()
-        userinfo_url = f"{googleapis_base_url.rstrip('/')}/oauth2/v2/userinfo"
+        userinfo_url = f"{googleapis_base_url.rstrip('/')}/oauth2/v2/userinfo?alt=json"
         response = await get_async(
-            userinfo_url, headers={"Authorization": f"Bearer {credentials.access_token}"}
+            userinfo_url,
+            headers={
+                "Authorization": f"Bearer {credentials.access_token}",
+                "User-Agent": ANTIGRAVITY_USER_AGENT,
+            },
         )
         response.raise_for_status()
         return response.json()
@@ -400,13 +458,247 @@ async def validate_token(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _extract_cloudaicompanion_project(data: Any) -> str:
+    """从 loadCodeAssist / onboardUser 响应中提取并规范化 cloudaicompanionProject。"""
+    if not isinstance(data, dict):
+        return ""
+    for key in ("cloudaicompanionProject", "cloudaicompanion_project", "projectId", "project"):
+        pid = normalize_project_id(data.get(key))
+        if pid:
+            return pid
+    return ""
+
+
+def _extract_tier_id(data: Any, *keys: str) -> Optional[str]:
+    """从响应中提取 paidTier / currentTier 的 id 字段。"""
+    if not isinstance(data, dict):
+        return None
+    for key in keys:
+        tier_obj = data.get(key)
+        if isinstance(tier_obj, dict):
+            raw_id = tier_obj.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                return raw_id.strip()
+    return None
+
+
+def _resolve_onboard_tier_id(load_resp: Dict[str, Any]) -> str:
+    """确定 onboardUser 所使用的 tierId（对齐 CLIProxyAPI defaultAntigravityTierID）。"""
+    paid_id = _extract_tier_id(load_resp, "paidTier", "paid_tier")
+    if paid_id:
+        return paid_id
+    for key in ("allowedTiers", "allowed_tiers"):
+        tiers = load_resp.get(key)
+        if isinstance(tiers, list):
+            for tier in tiers:
+                if not isinstance(tier, dict):
+                    continue
+                if tier.get("isDefault") is True or tier.get("is_default") is True:
+                    tid = tier.get("id")
+                    if isinstance(tid, str) and tid.strip():
+                        return tid.strip()
+    current_id = _extract_tier_id(load_resp, "currentTier", "current_tier")
+    if current_id:
+        return current_id
+    return "free-tier"
+
+
+def _validate_dynamic_google_endpoint(raw: Any) -> str:
+    """验证 loadCodeAssist 返回的动态 endpointUrl，仅放行可信的非沙盒 *.googleapis.com HTTPS 域名。"""
+    if not isinstance(raw, str):
+        return ""
+    trimmed = raw.strip().rstrip("/")
+    if not trimmed or any(c in trimmed for c in " \t\r\n?#"):
+        return ""
+    parsed = urlparse(trimmed)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return ""
+    if parsed.path or parsed.query or parsed.fragment or parsed.username:
+        return ""
+    host = parsed.hostname.lower()
+    if host.endswith(".sandbox.googleapis.com"):
+        return ""
+    if host != "googleapis.com" and not host.endswith(".googleapis.com"):
+        return ""
+    return f"https://{host}"
+
+
+def _extract_in_band_rpc_error(data: Any) -> Optional[str]:
+    """检查 HTTP 200 响应体中的 Google in-band RPC error 对象。"""
+    if not isinstance(data, dict):
+        return None
+    err_obj = data.get("error")
+    if not err_obj and isinstance(data.get("response"), dict):
+        err_obj = data["response"].get("error")
+    if isinstance(err_obj, dict) and any(v not in (None, "", 0, [], {}) for v in err_obj.values()):
+        code = err_obj.get("code", "")
+        status = err_obj.get("status", "")
+        message = err_obj.get("message", "")
+        return f"code={code}, status={status}, {message}".strip(", ")
+    if isinstance(err_obj, str) and err_obj.strip():
+        return err_obj.strip()
+    return None
+
+
+def _build_onboard_lro_poll_url(base_url: str, raw_op_name: Any) -> Optional[str]:
+    """根据 onboardUser 返回的 LRO operation.name 构建合法轮询 URL。"""
+    if not isinstance(raw_op_name, str):
+        return None
+    op_name = raw_op_name.strip().lstrip("/")
+    if not op_name or len(op_name) > 512:
+        return None
+    if "://" in op_name or any(ch in op_name for ch in "?#\\@%") or any(ch.isspace() or ord(ch) < 32 for ch in op_name):
+        return None
+    if op_name.startswith("v1internal/"):
+        op_name = op_name[len("v1internal/"):]
+    if not op_name or op_name == "v1internal" or op_name.startswith("v1internal/"):
+        return None
+    if any(seg in ("", ".", "..") for seg in op_name.split("/")):
+        return None
+    return f"{base_url.rstrip('/')}/v1internal/{op_name}"
+
+
+async def _do_load_code_assist(
+    api_base_url: str,
+    headers: Dict[str, str],
+    cloudaicompanion_project: str = "",
+) -> Dict[str, Any]:
+    """调用 POST /v1internal:loadCodeAssist（带 FULL_ELIGIBILITY_CHECK，对齐 Hub 2.36.0）。"""
+    request_url = f"{api_base_url.rstrip('/')}/v1internal:loadCodeAssist"
+    request_body: Dict[str, Any] = {
+        "metadata": {
+            "ideType": "ANTIGRAVITY",
+        },
+        "mode": _LOAD_CODE_ASSIST_MODE_FULL,
+    }
+    normalized_project = normalize_project_id(cloudaicompanion_project)
+    if normalized_project:
+        request_body["cloudaicompanionProject"] = normalized_project
+
+    log.debug(f"[loadCodeAssist] Fetching from: {request_url} (project={normalized_project or 'none'})")
+    response = await post_async(
+        request_url,
+        json=request_body,
+        headers=headers,
+        timeout=30.0,
+    )
+    log.debug(f"[loadCodeAssist] Response status: {response.status_code}")
+
+    if response.status_code < 200 or response.status_code >= 300:
+        log.warning(f"[loadCodeAssist] Failed: HTTP {response.status_code}")
+        log.warning(f"[loadCodeAssist] Response body: {response.text[:500]}")
+        raise Exception(f"HTTP {response.status_code}: {response.text[:200]}")
+
+    data = response.json()
+    rpc_err = _extract_in_band_rpc_error(data)
+    if rpc_err:
+        raise Exception(f"loadCodeAssist in-band RPC error: {rpc_err}")
+    if not isinstance(data, dict):
+        raise Exception("loadCodeAssist returned non-object JSON")
+    return data
+
+
+async def _onboard_user(
+    api_base_url: str,
+    headers: Dict[str, str],
+    tier_id: str,
+    dynamic_endpoint: str = "",
+) -> Optional[str]:
+    """
+    通过 POST /v1internal:onboardUser + LRO 轮询激活新账号并获取真实 cloudaicompanionProject。
+    对齐 CLIProxyAPI v8.1.18 (Hub 2.36.0 OnboardUser)。
+    """
+    request_body = {
+        "tierId": tier_id or "free-tier",
+        "metadata": {
+            "ideType": "ANTIGRAVITY",
+        },
+    }
+    base_candidates: List[str] = []
+    if dynamic_endpoint and dynamic_endpoint != api_base_url.rstrip("/"):
+        base_candidates.append(dynamic_endpoint)
+    base_candidates.append(api_base_url.rstrip("/"))
+
+    deadline = time.monotonic() + _ONBOARD_OPERATION_TIMEOUT_SECONDS
+    get_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+
+    for idx, base_url in enumerate(base_candidates):
+        onboard_url = f"{base_url}/v1internal:onboardUser"
+        remaining = max(1.0, deadline - time.monotonic())
+        log.info(f"[onboardUser] 尝试激活账号获取 project_id: url={onboard_url}, tier={tier_id}")
+
+        resp = await post_async(
+            onboard_url,
+            json=request_body,
+            headers=headers,
+            timeout=min(30.0, remaining),
+        )
+        if resp.status_code in (404, 405, 501) and idx < len(base_candidates) - 1:
+            log.warning(f"[onboardUser] 动态端点 {base_url} 不支持 (HTTP {resp.status_code})，回退到默认端点")
+            continue
+        if resp.status_code != 200:
+            log.warning(f"[onboardUser] Failed: HTTP {resp.status_code}, body={resp.text[:300]}")
+            return None
+
+        data = resp.json()
+        rpc_err = _extract_in_band_rpc_error(data)
+        if rpc_err:
+            log.warning(f"[onboardUser] in-band RPC error: {rpc_err}")
+            return None
+
+        if isinstance(data, dict) and data.get("done") is True:
+            pid = _extract_cloudaicompanion_project(data.get("response"))
+            if pid:
+                log.info(f"[onboardUser] 立即完成，获取到 project_id: {pid}")
+                return pid
+            log.warning("[onboardUser] done=True 但未返回 cloudaicompanionProject")
+            return None
+
+        poll_url = _build_onboard_lro_poll_url(base_url, data.get("name") if isinstance(data, dict) else None)
+        if not poll_url:
+            log.warning(f"[onboardUser] 未返回有效 LRO operation name: {str(data)[:200]}")
+            return None
+
+        for attempt in range(1, _ONBOARD_MAX_POLL_ATTEMPTS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log.warning("[onboardUser] LRO 轮询超时")
+                return None
+            await asyncio.sleep(min(_ONBOARD_POLL_INTERVAL_SECONDS, remaining))
+            poll_resp = await get_async(
+                poll_url,
+                headers=get_headers,
+                timeout=min(15.0, max(1.0, deadline - time.monotonic())),
+            )
+            if poll_resp.status_code != 200:
+                log.warning(f"[onboardUser] LRO 轮询失败 (attempt={attempt}, HTTP {poll_resp.status_code})")
+                return None
+            poll_data = poll_resp.json()
+            poll_rpc_err = _extract_in_band_rpc_error(poll_data)
+            if poll_rpc_err:
+                log.warning(f"[onboardUser] LRO in-band RPC error: {poll_rpc_err}")
+                return None
+            if isinstance(poll_data, dict) and poll_data.get("done") is True:
+                pid = _extract_cloudaicompanion_project(poll_data.get("response"))
+                if pid:
+                    log.info(f"[onboardUser] LRO 轮询第 {attempt} 次完成，获取到 project_id: {pid}")
+                    return pid
+                log.warning("[onboardUser] LRO done=True 但未返回 cloudaicompanionProject")
+                return None
+
+        log.warning(f"[onboardUser] 轮询 {_ONBOARD_MAX_POLL_ATTEMPTS} 次后仍未完成")
+        return None
+
+    return None
+
+
 async def fetch_project_id_and_tier(
     access_token: str,
     user_agent: str,
     api_base_url: str,
 ) -> Tuple[Optional[str], Optional[str]]:
     """
-    从 API 获取 project_id 和订阅等级
+    从 API 获取真实 project_id 和订阅等级（对齐 CLIProxyAPI v8.1.18 两阶段 loadCodeAssist + onboardUser 流程）。
 
     Args:
         access_token: Google OAuth access token
@@ -415,20 +707,21 @@ async def fetch_project_id_and_tier(
 
     Returns:
         (project_id, subscription_tier)
-        subscription_tier 可能是 "FREE", "PRO", "ULTRA" 或 None
+        project_id 获取失败时返回 None（不再伪造无效的 aicode-consumers 占位符）
+        subscription_tier 可能是 "free", "pro", "ultra" 或 None
     """
+    normalized_base = normalize_antigravity_api_url(api_base_url)
     headers = {
-        'User-Agent': user_agent,
-        'Authorization': f'Bearer {access_token}',
-        'Content-Type': 'application/json',
-        'Accept-Encoding': 'gzip'
+        "User-Agent": user_agent or ANTIGRAVITY_USER_AGENT,
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+        "Accept-Encoding": "gzip",
     }
 
     def _map_raw_tier(raw_tier: Optional[str]) -> Optional[str]:
         """将 loadCodeAssist 返回的 raw tier 按关键词映射为统一 tier。"""
         if not raw_tier:
             return None
-
         lowered = raw_tier.lower()
         if "ultra" in lowered:
             return "ultra"
@@ -436,100 +729,80 @@ async def fetch_project_id_and_tier(
             return "pro"
         if "free" in lowered:
             return "free"
-
         return "free"
 
-    subscription_tier = None
+    project_id: Optional[str] = None
+    paid_tier_raw: Optional[str] = None
+    current_tier_raw: Optional[str] = None
 
-    # 步骤 1: 尝试 loadCodeAssist
     try:
-        project_id, raw_tier = await _try_load_code_assist(api_base_url, headers)
-        subscription_tier = _map_raw_tier(raw_tier)
+        # Pass 1: 完整资格检查 loadCodeAssist
+        load_resp = await _do_load_code_assist(normalized_base, headers)
+        project_id = _extract_cloudaicompanion_project(load_resp) or None
+        paid_tier_raw = _extract_tier_id(load_resp, "paidTier", "paid_tier")
+        current_tier_raw = _extract_tier_id(load_resp, "currentTier", "current_tier")
+        discovered_endpoint = _validate_dynamic_google_endpoint(
+            load_resp.get("endpointUrl") or load_resp.get("endpoint_url")
+        )
 
-        if raw_tier:
+        # 新账号尚未激活 / 未返回 cloudaicompanionProject 时，走 onboardUser 流程
+        if not project_id:
+            onboard_tier = _resolve_onboard_tier_id(load_resp)
             log.info(
-                f"[fetch_project_id_and_tier] Raw tier '{raw_tier}' mapped to '{subscription_tier}'"
+                f"[fetch_project_id_and_tier] loadCodeAssist 未返回 project_id，触发 onboardUser (tier={onboard_tier})"
             )
+            project_id = await _onboard_user(
+                normalized_base, headers, onboard_tier, dynamic_endpoint=discovered_endpoint
+            )
+            if project_id and not paid_tier_raw:
+                # 激活完成后再查一次 loadCodeAssist 获取准确的 paidTier / currentTier
+                try:
+                    second_resp = await _do_load_code_assist(
+                        normalized_base, headers, cloudaicompanion_project=project_id
+                    )
+                    paid_tier_raw = _extract_tier_id(second_resp, "paidTier", "paid_tier") or paid_tier_raw
+                    current_tier_raw = _extract_tier_id(second_resp, "currentTier", "current_tier") or current_tier_raw
+                except Exception as second_err:
+                    log.warning(f"[fetch_project_id_and_tier] onboard 后二次 loadCodeAssist 失败: {second_err}")
 
-        if project_id:
-            return project_id, subscription_tier
-
-        log.warning("[fetch_project_id_and_tier] loadCodeAssist did not return project_id")
+        # Pass 2: Pass 1 返回了 project_id 但未返回 paidTier 时，带上 project_id 再查一次（Hub 2.36.0 规范）
+        elif not paid_tier_raw:
+            try:
+                second_resp = await _do_load_code_assist(
+                    normalized_base, headers, cloudaicompanion_project=project_id
+                )
+                second_pid = _extract_cloudaicompanion_project(second_resp)
+                if second_pid:
+                    project_id = second_pid
+                paid_tier_raw = _extract_tier_id(second_resp, "paidTier", "paid_tier") or paid_tier_raw
+                current_tier_raw = _extract_tier_id(second_resp, "currentTier", "current_tier") or current_tier_raw
+            except Exception as second_err:
+                log.warning(f"[fetch_project_id_and_tier] 二次 loadCodeAssist 查询 paidTier 失败: {second_err}")
 
     except Exception as e:
         log.warning(f"[fetch_project_id_and_tier] loadCodeAssist failed: {type(e).__name__}: {e}")
 
-    # 获取失败 -> 使用固定回退值，避免空 project_id 写入数据库
-    log.warning("[fetch_project_id_and_tier] 使用回退 project_id: aicode-consumers")
-    return "aicode-consumers", subscription_tier
+    raw_tier = paid_tier_raw or current_tier_raw
+    subscription_tier = _map_raw_tier(raw_tier)
+    if raw_tier:
+        log.info(
+            f"[fetch_project_id_and_tier] Resolved project_id={project_id}, "
+            f"raw_tier='{raw_tier}' -> '{subscription_tier}'"
+        )
+    elif not project_id:
+        log.warning("[fetch_project_id_and_tier] 未能获取到有效的 project_id")
+
+    return project_id, subscription_tier
 
 
 async def _try_load_code_assist(
     api_base_url: str,
     headers: dict
 ) -> Tuple[Optional[str], Optional[str]]:
-    """
-    尝试通过 loadCodeAssist 获取 project_id 和订阅等级
-
-    Returns:
-        (project_id, subscription_tier) 元组
-        subscription_tier 可能是 "FREE", "PRO", "ULTRA" 或 None
-    """
-    request_url = f"{api_base_url.rstrip('/')}/v1internal:loadCodeAssist"
-    request_body = {
-        "metadata": {
-            "ideType": "ANTIGRAVITY"
-        }
-    }
-
-    log.debug(f"[loadCodeAssist] Fetching project_id from: {request_url}")
-    log.debug(f"[loadCodeAssist] Request body: {request_body}")
-
-    response = await post_async(
-        request_url,
-        json=request_body,
-        headers=headers,
-        timeout=30.0,
+    """兼容旧调用方：单次调用 loadCodeAssist 并返回 (project_id, raw_tier)。"""
+    data = await _do_load_code_assist(normalize_antigravity_api_url(api_base_url), headers)
+    raw_tier = _extract_tier_id(data, "paidTier", "paid_tier") or _extract_tier_id(
+        data, "currentTier", "current_tier"
     )
-
-    log.debug(f"[loadCodeAssist] Response status: {response.status_code}")
-
-    if response.status_code == 200:
-        response_text = response.text
-        log.debug(f"[loadCodeAssist] Response body: {response_text}")
-
-        data = response.json()
-        log.debug(f"[loadCodeAssist] Response JSON keys: {list(data.keys())}")
-
-        # 提取订阅等级 - 优先使用 paidTier（更准确反映实际权益）
-        paid_tier = data.get("paidTier", {})
-        current_tier = data.get("currentTier", {})
-
-        # paidTier.id 优先，然后是 currentTier.id
-        subscription_tier = None
-        if isinstance(paid_tier, dict) and paid_tier.get("id"):
-            subscription_tier = paid_tier.get("id")
-            log.info(f"[loadCodeAssist] Found paidTier: {subscription_tier}")
-        elif isinstance(current_tier, dict) and current_tier.get("id"):
-            subscription_tier = current_tier.get("id")
-            log.info(f"[loadCodeAssist] Found currentTier: {subscription_tier}")
-
-        # 检查是否有 currentTier（表示用户已激活）
-        if current_tier:
-            log.info("[loadCodeAssist] User is already activated")
-
-            # 使用服务器返回的 project_id
-            project_id = data.get("cloudaicompanionProject")
-            if project_id:
-                log.info(f"[loadCodeAssist] Successfully fetched project_id: {project_id}, tier: {subscription_tier}")
-                return project_id, subscription_tier
-
-            log.warning("[loadCodeAssist] No project_id in response")
-            return None, subscription_tier
-        else:
-            log.info("[loadCodeAssist] User not activated yet (no currentTier)")
-            return None, None
-    else:
-        log.warning(f"[loadCodeAssist] Failed: HTTP {response.status_code}")
-        log.warning(f"[loadCodeAssist] Response body: {response.text[:500]}")
-        raise Exception(f"HTTP {response.status_code}: {response.text[:200]}")
+    project_id = _extract_cloudaicompanion_project(data) or None
+    return project_id, raw_tier

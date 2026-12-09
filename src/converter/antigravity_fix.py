@@ -878,22 +878,72 @@ def _split_tools_single_function(tools: Any) -> Any:
     return expanded_tools
 
 
-def _canonicalize_system_instruction(system_instruction: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_function_response_results(contents: Any) -> Any:
+    """对齐 CLIProxyAPI (normalizeAntigravityFunctionResponseResultsDoc)：
+    将 functionResponse.response 中的单字符串 {"result": "..."} 规范化为 {"output": "..."}。
+    """
+    if not isinstance(contents, list):
+        return contents
+    normalized_contents = []
+    for content in contents:
+        if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
+            normalized_contents.append(content)
+            continue
+        new_parts = []
+        changed = False
+        for part in content["parts"]:
+            if not isinstance(part, dict):
+                new_parts.append(part)
+                continue
+            updated_part = part
+            for fr_key in ("functionResponse", "function_response"):
+                fr = updated_part.get(fr_key)
+                if not isinstance(fr, dict):
+                    continue
+                resp = fr.get("response")
+                if isinstance(resp, dict) and isinstance(resp.get("result"), str) and "output" not in resp:
+                    new_resp = {k: v for k, v in resp.items() if k != "result"}
+                    new_resp["output"] = resp["result"]
+                    updated_part = {**updated_part, fr_key: {**fr, "response": new_resp}}
+                    changed = True
+            new_parts.append(updated_part)
+        normalized_contents.append({**content, "parts": new_parts} if changed else content)
+    return normalized_contents
+
+
+def _canonicalize_system_instruction(system_instruction: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """规范化 systemInstruction 为官方形态 {role: "user", parts: [...]}，统一键序 role -> parts -> 其余。
 
-    官方报文 systemInstruction 恒为:
-        { "role": "user", "parts": [ { "text": ... }, ... ] }
+    对齐 CLIProxyAPI normalizeAntigravitySystemInstructionDoc：
+    - role 恒定为 "user"
+    - 全文本 parts 合并为单条非空 text part；若全为空文本则丢弃整个 systemInstruction。
     """
     if not isinstance(system_instruction, dict):
         return system_instruction
 
-    canonical: Dict[str, Any] = {}
-    role = system_instruction.get("role")
-    if not isinstance(role, str) or not role:
-        role = "user"
-    canonical["role"] = role
+    canonical: Dict[str, Any] = {"role": "user"}
     if "parts" in system_instruction:
-        canonical["parts"] = system_instruction["parts"]
+        parts = system_instruction["parts"]
+        if isinstance(parts, list):
+            if not parts:
+                return None
+            all_text = True
+            texts: List[str] = []
+            for p in parts:
+                if isinstance(p, dict) and set(p.keys()) == {"text"} and isinstance(p.get("text"), str):
+                    if p["text"].strip():
+                        texts.append(p["text"])
+                else:
+                    all_text = False
+                    break
+            if all_text:
+                if not texts:
+                    return None
+                canonical["parts"] = [{"text": "\n\n".join(texts)}]
+            else:
+                canonical["parts"] = parts
+        else:
+            canonical["parts"] = parts
     for key, value in system_instruction.items():
         if key not in ("role", "parts"):
             canonical[key] = value
@@ -974,12 +1024,17 @@ def _normalize_generation_config(
                 )
                 thinking_config["thinkingBudget"] = CLAUDE_MIN_THINKING_BUDGET
 
-    # 官方标配 maxOutputTokens（在 thinkingConfig 剔除/钳制之后补齐）：
-    # Claude 64000（严禁超 64k），Gemini 家族 65536
+    # 官方 maxOutputTokens 上限保护（对齐 CLIProxyAPI v8.1.18）：
+    # - Claude 严禁超 64000，开启思考时需确保存在且大于 thinkingBudget；
+    # - 非 Claude 模型仅在客户端显式传入超限时上限钳制，不强行伪造 65536 以免与小上限模型冲突。
     is_claude_model = is_claude or "claude" in (upstream or "").lower()
-    default_max_output = CLAUDE_MAX_OUTPUT_TOKENS if is_claude_model else GEMINI_MAX_OUTPUT_TOKENS
-    if generation_config.get("maxOutputTokens") in (None, 65536, 64000):
-        generation_config["maxOutputTokens"] = default_max_output
+    max_limit = CLAUDE_MAX_OUTPUT_TOKENS if is_claude_model else GEMINI_MAX_OUTPUT_TOKENS
+    raw_max_out = generation_config.get("maxOutputTokens")
+    if isinstance(raw_max_out, int) and not isinstance(raw_max_out, bool):
+        if raw_max_out > max_limit:
+            generation_config["maxOutputTokens"] = max_limit
+    elif is_claude_model:
+        generation_config["maxOutputTokens"] = CLAUDE_MAX_OUTPUT_TOKENS
 
     # generationConfig 内部键序: candidateCount -> maxOutputTokens -> thinkingConfig -> temperature -> topP -> topK -> 其余
     ordered_keys = [
@@ -1079,7 +1134,8 @@ async def normalize_antigravity_request(
         if profile.family == "claude":
             contents = _prepare_claude_history(contents, generation_config)
 
-        result["contents"] = _ensure_tool_call_ids(contents, upstream)
+        contents = _ensure_tool_call_ids(contents, upstream)
+        result["contents"] = _normalize_function_response_results(contents)
 
     # ========== 3. 工具 (单函数独立包装形态) ==========
     if "tools" in result:
@@ -1094,7 +1150,11 @@ async def normalize_antigravity_request(
         # snake_case 键归一化为官方 camelCase
         result["systemInstruction"] = result.pop("system_instruction")
     if isinstance(result.get("systemInstruction"), dict):
-        result["systemInstruction"] = _canonicalize_system_instruction(result["systemInstruction"])
+        canonical_si = _canonicalize_system_instruction(result["systemInstruction"])
+        if canonical_si is None:
+            result.pop("systemInstruction", None)
+        else:
+            result["systemInstruction"] = canonical_si
     # 双写时 camelCase 优先，清除残留的 snake_case 键
     result.pop("system_instruction", None)
 
@@ -1108,7 +1168,10 @@ async def normalize_antigravity_request(
     generation_config.pop("frequencyPenalty", None)
     generation_config.pop("stopSequences", None)
 
-    result["safetySettings"] = DEFAULT_SAFETY_SETTINGS
+    # 对齐 CLIProxyAPI v8.1.18：不再强行注入包含 HARM_CATEGORY_JAILBREAK / HARM_CATEGORY_IMAGE_*
+    # 的默认 safetySettings（上游部分模型会因不支持的 category 枚举返回 400/500），
+    # 仅保留客户端显式传入的 safetySettings（若未传则清除）。
+    result.pop("safety_settings", None)
 
     # 显式覆盖（result 与入参共享 generationConfig 引用，必须切断）
     result.pop("generationConfig", None)

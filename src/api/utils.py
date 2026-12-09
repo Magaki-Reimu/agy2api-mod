@@ -37,6 +37,19 @@ async def handle_auto_ban(status_code: int, email: str) -> None:
         await set_cred_disabled(email, True)
 
 
+def is_uberproxy_lockdown_error(status_code: int, error_body: Optional[str]) -> bool:
+    """判断错误响应是否属于 Google UberProxy / Sandbox Lockdown HTML 拦截（端点配置问题而非单账号封禁）。"""
+    if status_code != 403 or not error_body:
+        return False
+    lowered = error_body[:4096].lower()
+    return (
+        "uberproxy" in lowered
+        or "sandbox service lockdown" in lowered
+        or "error code 69" in lowered
+        or ("<!doctype html" in lowered and "corp.google.com" in lowered)
+    )
+
+
 async def handle_error_with_retry(
     status_code: int,
     email: str,
@@ -44,21 +57,21 @@ async def handle_error_with_retry(
     attempt: int,
     max_retries: int,
     retry_interval: float,
+    allow_auto_ban: bool = True,
 ) -> bool:
     """
     统一处理错误和重试逻辑
 
     仅在以下情况下进行自动重试:
     1. 429错误(速率限制)
-    2. 503错误(服务不可用)
-    3. 500错误(服务临时不可用)
-    4. 导致凭证封禁的错误(AUTO_BAN_ERROR_CODES配置)
+    2. 500/502/503/504错误(服务临时不可用)
+    3. 导致凭证封禁的错误(AUTO_BAN_ERROR_CODES配置，且 allow_auto_ban=True)
 
     Returns:
         bool: True表示需要继续重试，False表示不需要重试
     """
     # 优先检查自动封禁
-    if await check_should_auto_ban(status_code):
+    if allow_auto_ban and await check_should_auto_ban(status_code):
         await handle_auto_ban(status_code, email)
 
         # 自动封禁后，仍然尝试重试（会在下次循环中自动获取新凭证）
@@ -71,8 +84,8 @@ async def handle_error_with_retry(
             return True
         return False
 
-    # 如果不触发自动封禁，仅对429、503和500错误进行重试
-    if status_code in (429, 500, 503) and retry_enabled and attempt < max_retries:
+    # 如果不触发自动封禁，仅对 429、500、502、503、504 临时错误进行重试
+    if status_code in (429, 500, 502, 503, 504) and retry_enabled and attempt < max_retries:
         log.info(
             f"[RETRY] {status_code} error encountered, retrying "
             f"(attempt {attempt + 1}/{max_retries})"

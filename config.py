@@ -11,6 +11,7 @@ import json
 import os
 import re
 from typing import Any, Optional
+from urllib.parse import urlparse, urlunparse
 
 from log import log
 
@@ -772,6 +773,47 @@ async def get_googleapis_proxy_url() -> str:
     )
 
 
+DEFAULT_ANTIGRAVITY_API_URL = "https://daily-cloudcode-pa.googleapis.com"
+_DEPRECATED_SANDBOX_HOSTS = {
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+}
+_sandbox_migration_warned = False
+
+
+def normalize_antigravity_api_url(raw_url: str) -> str:
+    """
+    规范化 Antigravity API URL，自动迁移已被 Google Sandbox Lockdown (Error Code 69)
+    封锁的 daily-cloudcode-pa.sandbox.googleapis.com 到正式 daily-cloudcode-pa.googleapis.com。
+    """
+    global _sandbox_migration_warned
+    url = (raw_url or "").strip().rstrip("/")
+    if not url:
+        return DEFAULT_ANTIGRAVITY_API_URL
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in _DEPRECATED_SANDBOX_HOSTS:
+        migrated = urlunparse(
+            (
+                parsed.scheme or "https",
+                "daily-cloudcode-pa.googleapis.com",
+                parsed.path.rstrip("/"),
+                parsed.params,
+                parsed.query,
+                parsed.fragment,
+            )
+        ).rstrip("/")
+        if not _sandbox_migration_warned:
+            log.warning(
+                f"检测到已失效的沙盒端点 {url}（Google UberProxy Error Code 69 已封锁非内部访问），"
+                f"已自动切换为 {migrated}"
+            )
+            _sandbox_migration_warned = True
+        return migrated
+
+    return url
+
+
 async def get_antigravity_api_url() -> str:
     """
     Get Antigravity API URL setting.
@@ -782,10 +824,11 @@ async def get_antigravity_api_url() -> str:
     Database config key: antigravity_api_url
     Default: https://daily-cloudcode-pa.googleapis.com
     """
-    return str(
+    raw_url = str(
         await get_config_value(
             "antigravity_api_url",
-            "https://daily-cloudcode-pa.googleapis.com",
+            DEFAULT_ANTIGRAVITY_API_URL,
             "ANTIGRAVITY_API_URL",
         )
     )
+    return normalize_antigravity_api_url(raw_url)

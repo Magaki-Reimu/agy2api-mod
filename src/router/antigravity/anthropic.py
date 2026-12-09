@@ -134,15 +134,38 @@ async def messages(
 
         # 提取响应体
         if hasattr(response, "body"):
-            response_body = response.body.decode() if isinstance(response.body, bytes) else response.body
+            response_body = (
+                response.body.decode("utf-8", errors="replace")
+                if isinstance(response.body, bytes)
+                else response.body
+            )
         elif hasattr(response, "content"):
-            response_body = response.content.decode() if isinstance(response.content, bytes) else response.content
+            response_body = (
+                response.content.decode("utf-8", errors="replace")
+                if isinstance(response.content, bytes)
+                else response.content
+            )
         else:
             response_body = str(response)
 
         try:
             gemini_response = json.loads(response_body)
         except Exception as e:
+            if status_code != 200:
+                log.warning(
+                    f"[ANTIGRAVITY ANTHROPIC] 上游返回非 JSON 错误响应 (status={status_code}): "
+                    f"{response_body[:300]}"
+                )
+                return JSONResponse(
+                    status_code=status_code,
+                    content={
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": response_body[:1000] or f"Upstream HTTP {status_code}",
+                        },
+                    },
+                )
             log.error(f"Failed to parse Gemini response: {e}")
             raise HTTPException(status_code=500, detail="Response parsing failed")
 

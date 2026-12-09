@@ -91,6 +91,8 @@ async def get_config(token: str = Depends(verify_panel_token)):
         # 合并存储系统配置（不覆盖环境变量）
         for key, value in storage_config.items():
             if key not in env_locked_keys:
+                if key == "antigravity_api_url" and isinstance(value, str):
+                    value = config.normalize_antigravity_api_url(value)
                 current_config[key] = value
 
         return JSONResponse(content={"config": current_config, "env_locked": list(env_locked_keys)})
@@ -265,6 +267,12 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         if "panel_password" in new_config:
             if not isinstance(new_config["panel_password"], str):
                 raise HTTPException(status_code=400, detail="控制面板密码必须是字符串")
+
+        # 规范化 Antigravity API URL（阻止保存已封锁的 sandbox 端点）
+        if "antigravity_api_url" in new_config and isinstance(new_config["antigravity_api_url"], str):
+            new_config["antigravity_api_url"] = config.normalize_antigravity_api_url(
+                new_config["antigravity_api_url"]
+            )
 
         # 获取环境变量锁定的配置键
         env_locked_keys = get_env_locked_keys()

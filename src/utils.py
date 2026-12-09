@@ -12,12 +12,12 @@ security = HTTPBearer()
 
 # Antigravity 官方语言服务枢纽 (Antigravity Hub) 指纹常量
 # 出站 User-Agent 对齐官方 Hub 签名（版本号与 CL 为 Google Piper 内部构建点，
-# 必须成对出现、全球正版客户端统一，切勿随机变动）：
-#   antigravity/hub/{OFFICIAL_HUB_VERSION} (aidev_client; os_type=windows; arch=amd64; cl={OFFICIAL_HUB_CL})
-OFFICIAL_HUB_VERSION = "2.28.0"
-OFFICIAL_HUB_CL = "1008300195"
-_HUB_FINGERPRINT_OS = "windows"
-_HUB_FINGERPRINT_ARCH = "amd64"
+# 必须成对出现、全球正版客户端统一，切勿随机变动，对齐 CLIProxyAPI v8.1.18）：
+#   antigravity/hub/{OFFICIAL_HUB_VERSION} (aidev_client; os_type=darwin; arch=arm64; cl={OFFICIAL_HUB_CL})
+OFFICIAL_HUB_VERSION = "2.37.0"
+OFFICIAL_HUB_CL = "1033035865"
+_HUB_FINGERPRINT_OS = "darwin"
+_HUB_FINGERPRINT_ARCH = "arm64"
 
 ANTIGRAVITY_USER_AGENT = (
     f"antigravity/hub/{OFFICIAL_HUB_VERSION} "
@@ -32,10 +32,12 @@ log.info(f"当前 Antigravity Hub 出站指纹: {ANTIGRAVITY_USER_AGENT}")
 # Antigravity OAuth Configuration
 ANTIGRAVITY_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
 ANTIGRAVITY_CLIENT_SECRET = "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"
+ANTIGRAVITY_AICODE_SCOPE = "https://www.googleapis.com/auth/aicode"
 ANTIGRAVITY_SCOPES = [
     'https://www.googleapis.com/auth/cloud-platform',
     'https://www.googleapis.com/auth/userinfo.email',
     'https://www.googleapis.com/auth/userinfo.profile',
+    ANTIGRAVITY_AICODE_SCOPE,
     'https://www.googleapis.com/auth/cclog',
     'https://www.googleapis.com/auth/experimentsandconfigs'
 ]

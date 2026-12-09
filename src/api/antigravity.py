@@ -29,6 +29,10 @@ from src.credential_manager import (
     should_refresh_token,
     update_credential_state,
 )
+from src.google_oauth_api import (
+    fetch_project_id_and_tier,
+    normalize_project_id,
+)
 from src.httpx_client import stream_post_async, post_async
 from src.models import Model, model_to_dict
 from src.storage.database import get_database
@@ -45,12 +49,136 @@ from src.request_body_log import record_request_body
 from src.api.utils import (
     handle_error_with_retry,
     get_retry_config,
+    is_uberproxy_lockdown_error,
     record_api_call_success,
     record_api_call_error,
     parse_and_log_cooldown,
 )
 
-# ==================== 全局凭证管理器 ====================
+# ==================== 全局模型枚举缓存 ====================
+# 从上游 fetchAvailableModels 响应学习 model_id -> 真实 MODEL_* 枚举（对齐 CLIProxyAPI v8.1.18）。
+# 未命中缓存时绝不把原始模型 ID 塞进 labels.model_enum。
+_MODEL_ENUM_CACHE: Dict[str, str] = {}
+_CASCADE_UUID_NAMESPACE = uuid.UUID("6ba7b812-9dad-11d1-80b4-00c04fd430c8")
+
+
+def _cache_model_enums(raw_models: Dict[str, Any]) -> None:
+    """从 fetchAvailableModels 的 models 字典中缓存 model_id -> enum 映射。"""
+    if not isinstance(raw_models, dict):
+        return
+    for model_id, entry in raw_models.items():
+        if not isinstance(model_id, str) or not isinstance(entry, dict):
+            continue
+        enum_val = entry.get("model")
+        if isinstance(enum_val, str) and enum_val.strip():
+            _MODEL_ENUM_CACHE[model_id.strip().lower()] = enum_val.strip()
+
+
+def _lookup_model_enum(model: str) -> str:
+    """查询上游通告的真实 model_enum；未命中时返回空串（调用方应省略 model_enum 键）。"""
+    if not model:
+        return ""
+    return _MODEL_ENUM_CACHE.get(model.strip().lower(), "")
+
+
+def _hash_antigravity_session_id(seed: str) -> str:
+    """按 FNV-1a 64-bit 有符号整数派生 sessionId（对齐 CLIProxyAPI HashAntigravitySessionID）。"""
+    h = 0xCBF29CE484222325
+    for byte in seed.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    if h >= 0x8000000000000000:
+        h -= 0x10000000000000000
+    return str(h)
+
+
+def _derive_cascade_uuid(seed: str) -> str:
+    """派生合法 UUIDv5 cascade_id（或无种子时生成 UUIDv4）。"""
+    if seed:
+        return str(uuid.uuid5(_CASCADE_UUID_NAMESPACE, seed))
+    return str(uuid.uuid4())
+
+
+def _count_agent_progress(contents: Any) -> Tuple[int, int, bool]:
+    """统计对话轮次与工具结果数（对齐 CLIProxyAPI antigravityAgentProgress）。
+
+    Returns:
+        (turns, results, has_prior_model_turn)
+    """
+    turns = 0
+    results = 0
+    has_prior_model_turn = False
+    if not isinstance(contents, list):
+        return turns, results, has_prior_model_turn
+    for content in contents:
+        if not isinstance(content, dict):
+            continue
+        role = str(content.get("role") or "").strip().lower()
+        is_model = role in ("model", "assistant")
+        if is_model:
+            has_prior_model_turn = True
+        generated = False
+        parts = content.get("parts")
+        if isinstance(parts, list):
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("functionResponse"), dict) or isinstance(part.get("function_response"), dict):
+                    results += 1
+                elif is_model:
+                    generated = True
+        if generated:
+            turns += 1
+    return turns, results, has_prior_model_turn
+
+
+def _is_anthropic_model(model: str) -> bool:
+    return "claude" in (model or "").lower()
+
+
+def _should_use_stream_for_non_stream(model: str) -> bool:
+    """对齐 CLIProxyAPI v8.1.18 Execute：Claude / gemini-3-pro / image 非流式改走 SSE 聚合。"""
+    lowered = (model or "").lower()
+    return (
+        _is_anthropic_model(lowered)
+        or "gemini-3-pro" in lowered
+        or "gemini-3.1-flash-image" in lowered
+    )
+
+
+async def _ensure_credential_project_id(
+    email: str,
+    credential_data: Dict[str, Any],
+) -> str:
+    """确保凭证具备有效的真实 project_id；若缺失或为旧占位符（如 aicode-consumers），自动拉取并回写数据库。"""
+    existing = normalize_project_id(credential_data.get("project_id"))
+    if existing:
+        return existing
+
+    access_token = credential_data.get("access_token") or credential_data.get("token")
+    if not access_token:
+        return ""
+
+    try:
+        api_base_url = await get_antigravity_api_url()
+        discovered_pid, discovered_tier = await fetch_project_id_and_tier(
+            access_token=access_token,
+            user_agent=ANTIGRAVITY_USER_AGENT,
+            api_base_url=api_base_url,
+        )
+        clean_pid = normalize_project_id(discovered_pid)
+        if clean_pid:
+            credential_data["project_id"] = clean_pid
+            if email:
+                state_update: Dict[str, Any] = {"project_id": clean_pid}
+                if discovered_tier:
+                    state_update["tier"] = discovered_tier
+                await update_credential_state(email, state_update)
+                log.info(f"[ANTIGRAVITY] 已为凭证 {email} 自动补齐真实 project_id: {clean_pid}")
+            return clean_pid
+    except Exception as e:
+        log.warning(f"[ANTIGRAVITY] 自动发现凭证 {email} project_id 失败: {e}")
+    return ""
 
 
 def _extract_first_user_text(request_payload: Dict[str, Any]) -> str:
@@ -69,52 +197,53 @@ def _extract_first_user_text(request_payload: Dict[str, Any]) -> str:
     return ""
 
 
-def _generate_request_id(session_id: str, step: int) -> str:
-    """构造官方形态的 requestId：`agent/{conversationId}/{unixMs}/{trajectoryId}/{step}`。
-
-    官方样本（3 份报文逐字核对），例如：
-        agent/a89a2006-72b4-470d-8282-3f1e4c88dc29/1790410048596/d3a2e3d2-21f9-411b-967f-53811898c2cd/14
-
-    - conversationId 段使用 sessionId 的单向哈希派生而非原文，同一会话稳定；
-    - unixMs 段每次请求都不同 → 天然的幂等隔离，避免重试命中上一次的 429 / 旧缓存；
-    - trajectoryId 段每请求唯一，与 unixMs 共同保证幂等隔离。
+def _generate_request_id(
+    cascade_id: str,
+    trajectory_id: str,
+    last_step: int,
+    *,
+    is_image: bool = False,
+) -> str:
+    """构造官方形态的 requestId（对齐 CLIProxyAPI v8.1.18）：
+    - 普通请求: `agent/{cascade_uuid}/{unixMs}/{trajectory_uuid}/{last_step + 1}`
+    - 图片生成: `image_gen/{unixMs}/{uuid}/0`
     """
     ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    if session_id:
-        conversation = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
-    else:
-        conversation = str(uuid.uuid4())
-    trajectory = uuid.uuid4().hex[:8]
-    return f"agent/{conversation}/{ts_ms}/{trajectory}/{step}"
+    if is_image:
+        return f"image_gen/{ts_ms}/{uuid.uuid4()}/0"
+    return f"agent/{cascade_id}/{ts_ms}/{trajectory_id}/{last_step + 1}"
 
 
-def _build_labels(model: str, trajectory_id: str, step: int) -> Dict[str, str]:
-    """构建官方上下文标签元数据（键序按官方字母序排布）。
+def _build_labels(
+    model: str,
+    cascade_id: str,
+    trajectory_id: str,
+    turns: int,
+    last_step: int,
+    has_prior_model_turn: bool = False,
+) -> Dict[str, str]:
+    """构建官方上下文标签元数据（键序严格对齐 CLIProxyAPI antigravity_payload_order.go）。"""
+    model_lower = (model or "").lower()
+    used_claude = _is_anthropic_model(model_lower)
+    used_claude_conservative = used_claude or has_prior_model_turn
+    used_non_gemini = "gemini" not in model_lower
+    model_enum = _lookup_model_enum(model)
 
-    官方样本（HAR 抓包）：
-    {
-      "last_step_index": "2",
-      "model_enum": "MODEL_PLACEHOLDER_M320",
-      "request_id": "0917011e-4959-4da9-8554-20499ed72869-2",
-      "trajectory_id": "0917011e-4959-4da9-8554-20499ed72869",
-      "used_claude": "false",
-      "used_claude_conservative": "false",
-      "used_non_gemini_model": "false"
+    labels: Dict[str, str] = {
+        "cascade_id": cascade_id,
+        "last_step_index": str(last_step),
     }
-    """
-    model_lower = model.lower() if model else ""
-    used_claude = "claude" in model_lower
-    # used_non_gemini_model：Claude / gpt-oss 等非 Gemini 家族模型为 true
-    used_non_gemini = used_claude or "gpt-oss" in model_lower or "grok" in model_lower
-    return {
-        "last_step_index": str(step),
-        "model_enum": model,
-        "request_id": f"{trajectory_id}-{step}",
+    if model_enum:
+        labels["model_enum"] = model_enum
+    labels.update({
+        "request_id": f"{trajectory_id}-{turns}",
+        "root_cascade_id": cascade_id,
         "trajectory_id": trajectory_id,
         "used_claude": str(used_claude).lower(),
-        "used_claude_conservative": str(used_claude).lower(),
+        "used_claude_conservative": str(used_claude_conservative).lower(),
         "used_non_gemini_model": str(used_non_gemini).lower(),
-    }
+    })
+    return labels
 
 
 def _has_function_tool(tools: Any) -> bool:
@@ -153,10 +282,10 @@ def _contents_have_tool_interactions(contents: Any) -> bool:
 def _should_forward_antigravity_header(header_name: str) -> bool:
     """判断是否向 Antigravity 上游透传该请求头。
 
-    对齐官方 Antigravity Hub 出站请求头（100% 同构）：
-    - 严格过滤 x-session-id / x-client-name / x-client-version / x-machine-id /
-      x-vscode-sessionid 等客户端或前端内部识别标头，规避 WAF 异常标记；
-    - 仅放行官方链路使用的追踪类标头。
+    对齐 CLIProxyAPI v8.1.18 & Hub 2.36.0：
+    - 严禁向 daily-cloudcode-pa / cloudcode-pa 透传 x-goog-user-project、
+      x-session-id / x-client-name / x-machine-id 等非标头；
+    - 仅放行官方原生请求头与分布式追踪标头。
     """
     normalized = header_name.strip().lower()
     if not normalized:
@@ -168,7 +297,8 @@ def _should_forward_antigravity_header(header_name: str) -> bool:
         "tracestate",
         "x-cloud-trace-context",
         "x-goog-request-params",
-        "x-goog-user-project",
+        "x-goog-request-reason",
+        "x-vertex-ai-llm-shared-request-type",
         "x-request-id",
     }
 
@@ -187,97 +317,128 @@ async def wrap_cli_request(
     gemini_request: Dict[str, Any],
     model: str,
     project_id: str,
+    credential_scope: str = "",
 ) -> Tuple[Dict[str, Any], str]:
     """
-    将 Gemini 格式请求包装成 Antigravity CLI 格式（对齐官方 v1internal 信封）。
+    将 Gemini 格式请求包装成 Antigravity CLI 格式（对齐 CLIProxyAPI v8.1.18 官方 v1internal 信封）。
     返回 (payload, request_id)。
 
     顶层信封严格遵循官方键序: project -> requestId -> request -> model -> userAgent -> requestType。
     """
-    # 浅拷贝 + 只重建需要修改的层（toolConfig/functionCallingConfig），
-    # 避免对大 payload（长对话历史）做整体 deepcopy 的热路径开销；
-    # contents 等未修改字段与调用方共享引用（调用方随后不再修改）
     inner = dict(gemini_request)
+    # 剥离上游禁止的内部控制字段（对齐 Hub 2.36.0 ccpahttp.shallowCloneAndStamp）
+    for forbidden_key in ("stream", "service_account", "serviceAccount"):
+        inner.pop(forbidden_key, None)
+
     first_user_text = _extract_first_user_text(inner)
-
-    # 注入 sessionId（会话段使用首个 user 文本哈希派生，同会话稳定利于前缀缓存）
-    session_id = str(inner.get("sessionId") or "").strip()
-    if not session_id:
-        if first_user_text:
-            digest = hashlib.sha256(first_user_text.encode("utf-8")).digest()
-            session_id_val = int.from_bytes(digest[:8], "big") & 0x7FFFFFFFFFFFFFFF
-            session_id = f"-{session_id_val}"
-        else:
-            session_id = f"-{uuid.uuid4().int % 9_000_000_000_000_000_000}"
-        inner["sessionId"] = session_id
-
-    # step：以 contents 历史轮次为基准
-    step = 1
-    contents = inner.get("contents")
-    if isinstance(contents, list) and contents:
-        step = max(1, len(contents))
-
-    # requestId：官方 5 段形态 agent/{conversationId}/{unixMs}/{trajectoryId}/{step}
-    request_id = _generate_request_id(session_id, step)
-    # trajectory_id 从 requestId 第 4 段提取（与顶层 requestId 严格同步一致）
-    rid_parts = request_id.split("/")
-    trajectory_id = rid_parts[3] if len(rid_parts) >= 5 else str(uuid.uuid4())
-
-    # 注入 labels（last_step_index 即上一步已完成索引 step - 1）
-    inner["labels"] = _build_labels(model, trajectory_id, max(0, step - 1))
-
-    # requestType 与 toolConfig 对齐官方 agent 状态机：
-    # - 常规智能体交互（有 tools 或含工具调用上下文）→ agent；
-    # - 纯文本问答 / 补全 → chat，且绝不携带 tools/toolConfig（避免 Agent 资源池限流）。
-    tools = inner.get("tools")
-    has_tools = _has_function_tool(tools)
-    has_tool_interactions = _contents_have_tool_interactions(inner.get("contents"))
-    is_agent_request = has_tools or has_tool_interactions
     is_image_request = "image" in (model or "").lower()
+    turns, results, has_prior_model_turn = _count_agent_progress(inner.get("contents"))
+    last_step = turns + results
 
-    if is_agent_request and not is_image_request:
-        # toolConfig 纯透传：客户端有就传，没有就不传（对齐官方 Antigravity 报文，
-        # 绝不主动注入任何默认 mode），连同 allowedFunctionNames 等字段完整保留。
-        # tools 兜底拆分为官方单函数独立切片形态（上游 normalize 已拆，此为最终出口保证）
-        # 循环依赖，延迟导入
-        from src.converter.antigravity_fix import _split_tools_single_function
-        if isinstance(inner.get("tools"), list):
-            inner["tools"] = _split_tools_single_function(inner["tools"])
-        # 孤立悬挂的 toolConfig（无对应 tools）会引发上游 400 INVALID_ARGUMENT
-        if not has_tools:
-            inner.pop("toolConfig", None)
-    else:
-        # 无工具交互 / 图片生成：剥离客户端可能携带的 tools/toolConfig，对齐官方 chat 报文
+    # 派生规范 UUIDv5/v4 cascade_id 与 trajectory_id，并按账号作用域隔离
+    incoming_session = str(inner.get("sessionId") or inner.pop("session_id", "") or "").strip()
+    cascade_seed = ""
+    if incoming_session:
+        cascade_seed = f"{credential_scope}\x00session\x00{incoming_session}"
+    elif first_user_text:
+        cascade_seed = f"{credential_scope}\x00content\x00{first_user_text}"
+    cascade_id = _derive_cascade_uuid(cascade_seed)
+    trajectory_id = str(uuid.uuid4())
+
+    if is_image_request:
+        request_id = _generate_request_id(cascade_id, trajectory_id, last_step, is_image=True)
         inner.pop("tools", None)
         inner.pop("toolConfig", None)
+        inner.pop("labels", None)
+    else:
+        inner["sessionId"] = _hash_antigravity_session_id(cascade_id)
+        request_id = _generate_request_id(cascade_id, trajectory_id, last_step, is_image=False)
+        inner["labels"] = _build_labels(
+            model=model,
+            cascade_id=cascade_id,
+            trajectory_id=trajectory_id,
+            turns=turns,
+            last_step=last_step,
+            has_prior_model_turn=has_prior_model_turn,
+        )
 
-    # 内部 request 拓扑对齐官方键序:
-    # contents -> systemInstruction -> tools -> toolConfig -> labels -> generationConfig -> sessionId -> 其余
+        tools = inner.get("tools")
+        has_tools = _has_function_tool(tools)
+        if has_tools:
+            # 循环依赖，延迟导入
+            from src.converter.antigravity_fix import _split_tools_single_function
+            if isinstance(tools, list):
+                inner["tools"] = _split_tools_single_function(tools)
+        else:
+            # 孤立悬挂的 toolConfig（无对应 tools）会引发上游 400 INVALID_ARGUMENT
+            inner.pop("toolConfig", None)
+
+    # 内部 request 拓扑对齐 CLIProxyAPI antigravity_payload_order.go:
+    # contents -> systemInstruction -> tools -> labels -> generationConfig -> sessionId -> toolConfig -> 其余
     inner = _align_inner_request_topology(inner)
 
-    payload = {
-        "project": project_id,
-        "requestId": request_id,
-        "request": inner,
-        "model": model,
-        "userAgent": "antigravity",
-        "requestType": "image_gen" if is_image_request else ("agent" if is_agent_request else "chat"),
-    }
+    clean_project_id = normalize_project_id(project_id)
+    payload: Dict[str, Any] = {}
+    if clean_project_id:
+        payload["project"] = clean_project_id
+    payload["requestId"] = request_id
+    payload["request"] = inner
+    payload["model"] = model
+    payload["userAgent"] = "antigravity"
+    payload["requestType"] = "image_gen" if is_image_request else "agent"
     return payload, request_id
+
+
+def _rotate_payload_for_credential(
+    payload: Dict[str, Any],
+    model: str,
+    project_id: str,
+    credential_scope: str = "",
+) -> None:
+    """跨账号切换凭证重试时更新 project 并轮换 cascade/trajectory/requestId/sessionId，防止跨账号元数据泄漏。"""
+    clean_pid = normalize_project_id(project_id)
+    if clean_pid:
+        payload["project"] = clean_pid
+    else:
+        payload.pop("project", None)
+
+    is_image_request = "image" in (model or "").lower()
+    inner = payload.get("request")
+    if not isinstance(inner, dict):
+        return
+
+    turns, results, has_prior_model_turn = _count_agent_progress(inner.get("contents"))
+    last_step = turns + results
+    if is_image_request:
+        payload["requestId"] = _generate_request_id("", "", last_step, is_image=True)
+        return
+
+    new_cascade = str(uuid.uuid4())
+    new_trajectory = str(uuid.uuid4())
+    inner["sessionId"] = _hash_antigravity_session_id(new_cascade)
+    inner["labels"] = _build_labels(
+        model=model,
+        cascade_id=new_cascade,
+        trajectory_id=new_trajectory,
+        turns=turns,
+        last_step=last_step,
+        has_prior_model_turn=has_prior_model_turn,
+    )
+    payload["requestId"] = _generate_request_id(new_cascade, new_trajectory, last_step, is_image=False)
 
 
 def _align_inner_request_topology(inner: Dict[str, Any]) -> Dict[str, Any]:
     """内部 request 严格按官方键序重组:
-    contents -> systemInstruction -> tools -> toolConfig -> labels -> generationConfig -> sessionId -> 其余
+    contents -> systemInstruction -> tools -> labels -> generationConfig -> sessionId -> toolConfig -> 其余
     """
     key_order = [
         "contents",
         "systemInstruction",
         "tools",
-        "toolConfig",
         "labels",
         "generationConfig",
         "sessionId",
+        "toolConfig",
     ]
     reordered: Dict[str, Any] = {}
     for key in key_order:
@@ -297,12 +458,11 @@ def build_antigravity_headers(
     extra_headers: Optional[Dict[str, str]] = None,
     model_name: str = "",
 ) -> Dict[str, str]:
-    """构建 Antigravity CLI API 请求头（对齐官方 Hub 出站指纹）。"""
+    """构建 Antigravity CLI API 请求头（对齐 CLIProxyAPI v8.1.18 官方 Hub 最小出站头集合）。"""
     headers = {
-        "User-Agent": ANTIGRAVITY_USER_AGENT,
-        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
-        "Accept": "*/*",
+        "Authorization": f"Bearer {access_token}",
+        "User-Agent": ANTIGRAVITY_USER_AGENT,
         "Accept-Encoding": "gzip",
     }
 
@@ -313,8 +473,159 @@ def build_antigravity_headers(
 
 
 def _is_retryable_status(status_code: int, disable_error_codes: List[int]) -> bool:
-    """统一判断是否属于可重试状态码。"""
-    return status_code in (429, 503) or status_code in disable_error_codes
+    """统一判断是否属于可重试状态码（含 500/502/503/504 临时错误及 429 限流）。"""
+    return status_code in (429, 500, 502, 503, 504) or status_code in disable_error_codes
+
+
+def _merge_sse_chunks_to_unary(raw_chunks: List[str]) -> Optional[Dict[str, Any]]:
+    """将 v1internal SSE 数据行聚合为单条标准 v1internal unary JSON 响应（供 Claude / Gemini-3-Pro 非流式使用）。"""
+    merged_parts: List[Dict[str, Any]] = []
+    finish_reason: Optional[str] = None
+    safety_ratings: Any = None
+    grounding_metadata: Any = None
+    citation_metadata: Any = None
+    usage_metadata: Any = None
+    model_version: Optional[str] = None
+    response_id: Optional[str] = None
+    trace_id: Optional[str] = None
+    had_payload = False
+
+    def _append_part(part: Dict[str, Any]) -> None:
+        if not isinstance(part, dict):
+            return
+        # 纯文本/纯思考文本连续合并，保留 thoughtSignature 与工具调用/媒体原样边界
+        is_mergeable_text = (
+            "text" in part
+            and isinstance(part.get("text"), str)
+            and "functionCall" not in part
+            and "functionResponse" not in part
+            and "inlineData" not in part
+            and "fileData" not in part
+            and "executableCode" not in part
+            and "codeExecutionResult" not in part
+        )
+        if is_mergeable_text and merged_parts:
+            prev = merged_parts[-1]
+            prev_is_text = (
+                "text" in prev
+                and isinstance(prev.get("text"), str)
+                and "functionCall" not in prev
+                and "functionResponse" not in prev
+                and "inlineData" not in prev
+                and "fileData" not in prev
+                and "executableCode" not in prev
+                and "codeExecutionResult" not in prev
+            )
+            if (
+                prev_is_text
+                and bool(prev.get("thought")) == bool(part.get("thought"))
+                and "thoughtSignature" not in prev
+            ):
+                prev["text"] += part["text"]
+                if "thoughtSignature" in part:
+                    prev["thoughtSignature"] = part["thoughtSignature"]
+                return
+        merged_parts.append(dict(part))
+
+    for line in raw_chunks:
+        text = line.strip()
+        if not text or not text.startswith("data:"):
+            continue
+        data_str = text[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data_str)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        had_payload = True
+        if isinstance(obj.get("traceId"), str):
+            trace_id = obj["traceId"]
+        inner = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+        if isinstance(inner.get("usageMetadata"), dict):
+            usage_metadata = inner["usageMetadata"]
+        if isinstance(inner.get("modelVersion"), str):
+            model_version = inner["modelVersion"]
+        if isinstance(inner.get("responseId"), str):
+            response_id = inner["responseId"]
+        candidates = inner.get("candidates")
+        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+            cand = candidates[0]
+            content = cand.get("content")
+            if isinstance(content, dict) and isinstance(content.get("parts"), list):
+                for part in content["parts"]:
+                    _append_part(part)
+            if cand.get("finishReason"):
+                finish_reason = cand["finishReason"]
+            if cand.get("safetyRatings") is not None:
+                safety_ratings = cand["safetyRatings"]
+            if cand.get("groundingMetadata") is not None:
+                grounding_metadata = cand["groundingMetadata"]
+            if cand.get("citationMetadata") is not None:
+                citation_metadata = cand["citationMetadata"]
+
+    if not had_payload:
+        return None
+
+    candidate: Dict[str, Any] = {
+        "content": {
+            "role": "model",
+            "parts": merged_parts,
+        },
+        "index": 0,
+    }
+    if finish_reason:
+        candidate["finishReason"] = finish_reason
+    if safety_ratings is not None:
+        candidate["safetyRatings"] = safety_ratings
+    if grounding_metadata is not None:
+        candidate["groundingMetadata"] = grounding_metadata
+    if citation_metadata is not None:
+        candidate["citationMetadata"] = citation_metadata
+
+    response_inner: Dict[str, Any] = {"candidates": [candidate]}
+    if usage_metadata is not None:
+        response_inner["usageMetadata"] = usage_metadata
+    if model_version is not None:
+        response_inner["modelVersion"] = model_version
+    if response_id is not None:
+        response_inner["responseId"] = response_id
+
+    envelope: Dict[str, Any] = {"response": response_inner}
+    if trace_id is not None:
+        envelope["traceId"] = trace_id
+    return envelope
+
+
+async def _execute_non_stream_via_sse(
+    body: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+    log_ctx: Optional[Dict[str, Any]] = None,
+) -> Response:
+    """通过 stream_request (alt=sse) 执行非流式请求并聚合成单个 JSON Response。"""
+    chunks: List[str] = []
+    async for item in stream_request(body=body, native=False, headers=headers, log_ctx=log_ctx):
+        if isinstance(item, Response):
+            return item
+        if isinstance(item, bytes):
+            chunks.append(item.decode("utf-8", errors="replace"))
+        elif isinstance(item, str):
+            chunks.append(item)
+
+    merged = _merge_sse_chunks_to_unary(chunks)
+    if merged is None:
+        return Response(
+            content=json.dumps({"error": "服务返回空回复"}),
+            status_code=500,
+            media_type="application/json",
+        )
+    return Response(
+        content=json.dumps(merged, ensure_ascii=False),
+        status_code=200,
+        media_type="application/json",
+    )
 
 
 async def _switch_credential_for_retry(
@@ -322,7 +633,7 @@ async def _switch_credential_for_retry(
     next_cred_task: Optional[asyncio.Task],
     retry_interval: float,
     refresh_credential_fast: Callable[[], Any],
-    apply_cred_result: Callable[[Tuple[str, Dict[str, Any]]], bool],
+    apply_cred_result: Callable[[Tuple[str, Dict[str, Any]]], Any],
     log_prefix: str,
 ) -> Tuple[bool, Optional[asyncio.Task]]:
     """优先使用预热凭证，失败后退回同步刷新。"""
@@ -330,7 +641,7 @@ async def _switch_credential_for_retry(
         try:
             cred_result = await next_cred_task
             next_cred_task = None
-            if cred_result and apply_cred_result(cred_result):
+            if cred_result and await apply_cred_result(cred_result):
                 await asyncio.sleep(retry_interval)
                 return True, next_cred_task
         except Exception as e:
@@ -468,7 +779,6 @@ async def stream_request(
     current_file, credential_data = cred_result
     log_entry["credential_email"] = current_file
     access_token = credential_data.get("access_token") or credential_data.get("token")
-    project_id = credential_data.get("project_id", "")
 
     if not access_token:
         log.error(f"[ANTIGRAVITY STREAM] No access token in credential: {current_file}")
@@ -485,6 +795,8 @@ async def stream_request(
         )
         return
 
+    project_id = await _ensure_credential_project_id(current_file, credential_data)
+
     # 2. 构建URL和请求头（端点来自配置，支持面板热更新）
     target_url = f"{await get_antigravity_api_url()}/v1internal:streamGenerateContent?alt=sse"
 
@@ -492,7 +804,12 @@ async def stream_request(
 
     # 构建 CLI 格式请求体
     inner_request = body.get("request", body)
-    final_payload, _ = await wrap_cli_request(inner_request, model_name, project_id)
+    final_payload, _ = await wrap_cli_request(
+        inner_request,
+        model_name,
+        project_id,
+        credential_scope=current_file,
+    )
 
     # 3. 调用stream_post_async进行请求
     retry_config = await get_retry_config()
@@ -504,53 +821,64 @@ async def stream_request(
     last_error_body = ""  # 详细日志：最后一次的错误响应体
     next_cred_task = None  # 预热的下一个凭证任务
     excluded_emails: Set[str] = {current_file} if current_file else set()
+    retried_401 = False  # 当前凭证是否已执行过一次 401 强制刷新重试
 
-    # 内部函数：快速更新凭证(只更新token和project_id,避免重建整个请求)
+    # 内部函数：快速更新凭证(更新token/project_id并轮换跨账号追踪ID)
     async def refresh_credential_fast(strict_exclude: bool = False):
-        nonlocal current_file, access_token, auth_headers, project_id, final_payload
-        cred_result = await get_valid_credential(
+        nonlocal current_file, credential_data, access_token, auth_headers, project_id, final_payload, retried_401
+        next_result = await get_valid_credential(
             model_name=model_name,
             session_key=session_key,
             exclude_emails=excluded_emails,
         )
-        if not cred_result and not strict_exclude:
+        if not next_result and not strict_exclude:
             # 若排除已尝试凭证后无候选，退回不排除（例如仅有一个可用凭证时的普通重试）
-            cred_result = await get_valid_credential(
+            next_result = await get_valid_credential(
                 model_name=model_name, session_key=session_key
             )
-        if not cred_result:
+        if not next_result:
             return None
-        current_file, credential_data = cred_result
-        if current_file:
-            excluded_emails.add(current_file)
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token:
+        new_file, new_cred_data = next_result
+        if new_file:
+            excluded_emails.add(new_file)
+        new_token = new_cred_data.get("access_token") or new_cred_data.get("token")
+        if not new_token:
             return None
-        # 只更新token和project_id,不重建整个headers和payload
+        current_file = new_file
+        credential_data = new_cred_data
+        access_token = new_token
+        project_id = await _ensure_credential_project_id(current_file, credential_data)
         auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
+        _rotate_payload_for_credential(final_payload, model_name, project_id, current_file)
+        retried_401 = False
         return True
 
     async def refresh_credential_fast_strict():
         return await refresh_credential_fast(strict_exclude=True)
 
-    def apply_cred_result(cred_result: Tuple[str, Dict[str, Any]]) -> bool:
-        nonlocal current_file, access_token, project_id, auth_headers, final_payload
-        current_file, credential_data = cred_result
-        if current_file:
-            excluded_emails.add(current_file)
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token or not project_id:
+    async def apply_cred_result(next_result: Tuple[str, Dict[str, Any]]) -> bool:
+        nonlocal current_file, credential_data, access_token, project_id, auth_headers, final_payload, retried_401
+        new_file, new_cred_data = next_result
+        if new_file:
+            excluded_emails.add(new_file)
+        new_token = new_cred_data.get("access_token") or new_cred_data.get("token")
+        if not new_token:
             return False
+        current_file = new_file
+        credential_data = new_cred_data
+        access_token = new_token
+        project_id = await _ensure_credential_project_id(current_file, credential_data)
         auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
+        _rotate_payload_for_credential(final_payload, model_name, project_id, current_file)
+        retried_401 = False
         return True
 
-    for attempt in range(max_retries + 1):
+    attempt = 0
+    while attempt <= max_retries:
         success_recorded = False  # 标记是否已记录成功
         need_retry = False  # 标记是否需要重试
+        same_cred_401_retry = False  # 标记是否已通过 401 刷新令牌同凭证重试
+        switched_404 = False  # 标记 404 已完成切凭证，直接进入下一次循环
         usage_tokens: Dict[str, int] = {}  # 从流中提取的 token 用量
         attempt_start_time = time.time()  # 本次上游调用开始时间
 
@@ -603,6 +931,36 @@ async def stream_request(
                         error_body = ""
                     last_error_body = error_body or ""
 
+                    # 401 未授权：先对同一凭证强制刷新一次 access_token 并重试，避免刚过期就误封
+                    if status_code == 401 and not retried_401:
+                        retried_401 = True
+                        log.warning(
+                            f"[ANTIGRAVITY STREAM] 凭证 {current_file} 返回 401，强制刷新访问令牌后同凭证重试一次"
+                        )
+                        refreshed = await refresh_token(credential_data, current_file)
+                        new_token = (
+                            (refreshed.get("access_token") or refreshed.get("token"))
+                            if isinstance(refreshed, dict)
+                            else None
+                        )
+                        if new_token:
+                            credential_data = refreshed
+                            access_token = new_token
+                            auth_headers["Authorization"] = f"Bearer {access_token}"
+                            same_cred_401_retry = True
+                            break
+
+                    # Google UberProxy / Sandbox Service Lockdown 403：端点被封禁而非单账号故障，严禁误封凭证池
+                    if is_uberproxy_lockdown_error(status_code, error_body):
+                        log.error(
+                            "[ANTIGRAVITY STREAM] 上游返回 Google UberProxy Sandbox Service Lockdown (403 / Error Code 69)，"
+                            "当前端点不可用于外部账号，跳过自动禁用凭证并直接返回原始 403。"
+                            "请确认 ANTIGRAVITY_API_URL 已指向 https://daily-cloudcode-pa.googleapis.com"
+                        )
+                        await _log_stream_result(status_code, False, error_body[:500] or "HTTP 403 UberProxy Lockdown")
+                        yield chunk
+                        return
+
                     # 404 模型不可用：立即更新该凭证的模型列表，并尝试切换到其他支持该模型的凭证重试
                     if status_code == 404:
                         log.warning(
@@ -615,7 +973,7 @@ async def stream_request(
                             switched, next_cred_task = await _switch_credential_for_retry(
                                 next_cred_task=None,
                                 retry_interval=0.0,
-                                refresh_credential_fast=lambda: refresh_credential_fast_strict(),
+                                refresh_credential_fast=refresh_credential_fast_strict,
                                 apply_cred_result=apply_cred_result,
                                 log_prefix="[ANTIGRAVITY STREAM]",
                             )
@@ -623,12 +981,13 @@ async def stream_request(
                                 log.info(
                                     f"[ANTIGRAVITY STREAM] 404 已切换至新凭证 {current_file} 重试 (attempt {attempt + 2}/{max_retries + 1})"
                                 )
-                                continue
+                                switched_404 = True
+                                break
                         log.error(f"[ANTIGRAVITY STREAM] 无其他支持模型 {model_name} 的凭证，返回 404")
                         yield chunk
                         return
 
-                    # 如果错误码是429、503或者在禁用码当中，做好记录后进行重试
+                    # 如果错误码是 429/500/502/503/504 或者在禁用码当中，做好记录后进行重试
                     if _is_retryable_status(status_code, DISABLE_ERROR_CODES):
                         log.warning(f"[ANTIGRAVITY STREAM] 流式请求失败 (status={status_code}), 凭证: {current_file}, 响应: {error_body[:500] if error_body else '无'}")
 
@@ -658,7 +1017,15 @@ async def stream_request(
                         await _log_stream_result(status_code, False, error_body[:500] or f"HTTP {status_code}")
 
                         # 检查是否应该重试
-                        should_retry = await handle_error_with_retry(status_code, current_file, retry_config["retry_enabled"], attempt, max_retries, retry_interval)
+                        should_retry = await handle_error_with_retry(
+                            status_code,
+                            current_file,
+                            retry_config["retry_enabled"],
+                            attempt,
+                            max_retries,
+                            retry_interval,
+                            allow_auto_ban=True,
+                        )
 
                         if should_retry and attempt < max_retries:
                             need_retry = True
@@ -695,6 +1062,15 @@ async def stream_request(
 
                     yield chunk
 
+            # 401 强制刷新后同凭证立即重试（不消耗 failover 次数）
+            if same_cred_401_retry:
+                continue
+
+            # 404 已完成切换凭证，直接进入下一次尝试
+            if switched_404:
+                attempt += 1
+                continue
+
             # 流式请求完成，检查结果
             if success_recorded:
                 log.debug(f"[ANTIGRAVITY STREAM] 流式响应完成，模型: {model_name}")
@@ -719,7 +1095,7 @@ async def stream_request(
                         media_type="application/json"
                     )
                     return
-            
+
             # 统一处理重试
             if need_retry:
                 log.info(f"[ANTIGRAVITY STREAM] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
@@ -732,14 +1108,18 @@ async def stream_request(
                     log_prefix="[ANTIGRAVITY STREAM]",
                 )
                 if not switched:
-                    # 换凭证失败，本次未调用谷歌 API，不产生日志
+                    # 换凭证失败时优先透传最后一次上游真实错误，避免把 403/429 掩盖成 500
                     log.error("[ANTIGRAVITY STREAM] 重试时无可用凭证或令牌")
-                    yield Response(
-                        content=json.dumps({"error": "当前无可用凭证"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
+                    if last_error_response is not None:
+                        yield last_error_response
+                    else:
+                        yield Response(
+                            content=json.dumps({"error": "当前无可用凭证"}),
+                            status_code=500,
+                            media_type="application/json"
+                        )
                     return
+                attempt += 1
                 continue  # 重试
 
         except GeneratorExit:
@@ -758,6 +1138,7 @@ async def stream_request(
                 # 本次上游调用（异常）产生一条日志
                 await _log_stream_result(500, False, f"异常: {e}")
                 await asyncio.sleep(retry_interval)
+                attempt += 1
                 continue
             else:
                 # 所有重试都失败，返回最后一次的错误（如果有）
@@ -804,6 +1185,11 @@ async def non_stream_request(
         Response对象
     """
     model_name = body.get("model", "")
+
+    # 对齐 CLIProxyAPI v8.1.18：Claude / gemini-3-pro / image 非流式走 SSE 聚合通道，避免 unary 端点 500/400
+    if _should_use_stream_for_non_stream(model_name):
+        log.debug(f"[ANTIGRAVITY] 模型 {model_name} 非流式请求改走 SSE 聚合通道")
+        return await _execute_non_stream_via_sse(body=body, headers=headers, log_ctx=log_ctx)
 
     # 请求日志：开始时间与基础条目（成功/失败均会记录一次）
     log_entry = _base_log_entry(model_name, "", False, log_ctx)
@@ -871,7 +1257,6 @@ async def non_stream_request(
     current_file, credential_data = cred_result
     log_entry["credential_email"] = current_file
     access_token = credential_data.get("access_token") or credential_data.get("token")
-    project_id = credential_data.get("project_id", "")
 
     if not access_token:
         log.error(f"[ANTIGRAVITY] No access token in credential: {current_file}")
@@ -883,6 +1268,8 @@ async def non_stream_request(
             media_type="application/json"
         )
 
+    project_id = await _ensure_credential_project_id(current_file, credential_data)
+
     # 2. 构建URL和请求头（端点来自配置，支持面板热更新）
     target_url = f"{await get_antigravity_api_url()}/v1internal:generateContent"
 
@@ -890,7 +1277,12 @@ async def non_stream_request(
 
     # 构建 CLI 格式请求体
     inner_request = body.get("request", body)
-    final_payload, _ = await wrap_cli_request(inner_request, model_name, project_id)
+    final_payload, _ = await wrap_cli_request(
+        inner_request,
+        model_name,
+        project_id,
+        credential_scope=current_file,
+    )
 
     # 3. 调用post_async进行请求
     retry_config = await get_retry_config()
@@ -901,53 +1293,62 @@ async def non_stream_request(
     last_error_response = None  # 记录最后一次的错误响应
     next_cred_task = None  # 预热的下一个凭证任务
     excluded_emails: Set[str] = {current_file} if current_file else set()
+    retried_401 = False  # 当前凭证是否已执行过一次 401 强制刷新重试
 
-    # 内部函数：快速更新凭证(只更新token和project_id,避免重建整个请求)
+    # 内部函数：快速更新凭证(更新token/project_id并轮换跨账号追踪ID)
     async def refresh_credential_fast(strict_exclude: bool = False):
-        nonlocal current_file, access_token, auth_headers, project_id, final_payload
-        cred_result = await get_valid_credential(
+        nonlocal current_file, credential_data, access_token, auth_headers, project_id, final_payload, retried_401
+        next_result = await get_valid_credential(
             model_name=model_name,
             session_key=session_key,
             exclude_emails=excluded_emails,
         )
-        if not cred_result and not strict_exclude:
-            cred_result = await get_valid_credential(
+        if not next_result and not strict_exclude:
+            next_result = await get_valid_credential(
                 model_name=model_name, session_key=session_key
             )
-        if not cred_result:
+        if not next_result:
             return None
-        current_file, credential_data = cred_result
-        if current_file:
-            excluded_emails.add(current_file)
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token:
+        new_file, new_cred_data = next_result
+        if new_file:
+            excluded_emails.add(new_file)
+        new_token = new_cred_data.get("access_token") or new_cred_data.get("token")
+        if not new_token:
             return None
-        # 只更新token和project_id,不重建整个headers和payload
+        current_file = new_file
+        credential_data = new_cred_data
+        access_token = new_token
+        project_id = await _ensure_credential_project_id(current_file, credential_data)
         auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
+        _rotate_payload_for_credential(final_payload, model_name, project_id, current_file)
+        retried_401 = False
         return True
 
     async def refresh_credential_fast_strict():
         return await refresh_credential_fast(strict_exclude=True)
 
-    def apply_cred_result(cred_result: Tuple[str, Dict[str, Any]]) -> bool:
-        nonlocal current_file, access_token, project_id, auth_headers, final_payload
-        current_file, credential_data = cred_result
-        if current_file:
-            excluded_emails.add(current_file)
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token or not project_id:
+    async def apply_cred_result(next_result: Tuple[str, Dict[str, Any]]) -> bool:
+        nonlocal current_file, credential_data, access_token, project_id, auth_headers, final_payload, retried_401
+        new_file, new_cred_data = next_result
+        if new_file:
+            excluded_emails.add(new_file)
+        new_token = new_cred_data.get("access_token") or new_cred_data.get("token")
+        if not new_token:
             return False
+        current_file = new_file
+        credential_data = new_cred_data
+        access_token = new_token
+        project_id = await _ensure_credential_project_id(current_file, credential_data)
         auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
+        _rotate_payload_for_credential(final_payload, model_name, project_id, current_file)
+        retried_401 = False
         return True
 
-    for attempt in range(max_retries + 1):
+    attempt = 0
+    while attempt <= max_retries:
         need_retry = False  # 标记是否需要重试
         attempt_start_time = time.time()  # 本次上游调用开始时间
-        
+
         try:
             response = await post_async(
                 url=target_url,
@@ -962,14 +1363,14 @@ async def non_stream_request(
                 # 检查是否为空回复
                 if not response.content or len(response.content) == 0:
                     log.warning(f"[ANTIGRAVITY] 收到200响应但内容为空，凭证: {current_file}")
-                    
+
                     # 记录错误
                     await record_api_call_error(current_file, 200, None, model_name=model_name,
                         error_message="Empty response from API"
                     )
                     # 本次上游调用（空回复）产生一条日志
                     await _log_result(200, False, error_message="Empty response from API")
-                    
+
                     if attempt < max_retries:
                         need_retry = True
                     else:
@@ -1006,6 +1407,34 @@ async def non_stream_request(
                     pass
                 last_error_body = error_text
 
+                # 401 未授权：先对同一凭证强制刷新一次 access_token 并重试，避免刚过期就误封
+                if status_code == 401 and not retried_401:
+                    retried_401 = True
+                    log.warning(
+                        f"[ANTIGRAVITY] 凭证 {current_file} 返回 401，强制刷新访问令牌后同凭证重试一次"
+                    )
+                    refreshed = await refresh_token(credential_data, current_file)
+                    new_token = (
+                        (refreshed.get("access_token") or refreshed.get("token"))
+                        if isinstance(refreshed, dict)
+                        else None
+                    )
+                    if new_token:
+                        credential_data = refreshed
+                        access_token = new_token
+                        auth_headers["Authorization"] = f"Bearer {access_token}"
+                        continue
+
+                # Google UberProxy / Sandbox Service Lockdown 403：端点被封禁而非单账号故障，严禁误封凭证池
+                if is_uberproxy_lockdown_error(status_code, error_text):
+                    log.error(
+                        "[ANTIGRAVITY] 上游返回 Google UberProxy Sandbox Service Lockdown (403 / Error Code 69)，"
+                        "当前端点不可用于外部账号，跳过自动禁用凭证并直接返回原始 403。"
+                        "请确认 ANTIGRAVITY_API_URL 已指向 https://daily-cloudcode-pa.googleapis.com"
+                    )
+                    await _log_result(status_code, False, error_message=error_text[:500] or "HTTP 403 UberProxy Lockdown")
+                    return last_error_response
+
                 # 404 模型不可用：立即更新该凭证的模型列表，并尝试切换到其他支持该模型的凭证重试
                 if status_code == 404:
                     log.warning(
@@ -1026,6 +1455,7 @@ async def non_stream_request(
                             log.info(
                                 f"[ANTIGRAVITY] 404 已切换至新凭证 {current_file} 重试 (attempt {attempt + 2}/{max_retries + 1})"
                             )
+                            attempt += 1
                             continue
                     log.error(f"[ANTIGRAVITY] 无其他支持模型 {model_name} 的凭证，返回 404")
                     return last_error_response
@@ -1059,7 +1489,15 @@ async def non_stream_request(
                     await _log_result(status_code, False, error_message=error_text[:500] or f"HTTP {status_code}")
 
                     # 检查是否应该重试
-                    should_retry = await handle_error_with_retry(status_code, current_file, retry_config["retry_enabled"], attempt, max_retries, retry_interval)
+                    should_retry = await handle_error_with_retry(
+                        status_code,
+                        current_file,
+                        retry_config["retry_enabled"],
+                        attempt,
+                        max_retries,
+                        retry_interval,
+                        allow_auto_ban=True,
+                    )
 
                     if should_retry and attempt < max_retries:
                         need_retry = True
@@ -1075,7 +1513,7 @@ async def non_stream_request(
                     )
                     await _log_result(status_code, False, error_message=error_text[:500] or f"HTTP {status_code}")
                     return last_error_response
-            
+
             # 统一处理重试
             if need_retry:
                 log.info(f"[ANTIGRAVITY] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
@@ -1088,13 +1526,16 @@ async def non_stream_request(
                     log_prefix="[ANTIGRAVITY]",
                 )
                 if not switched:
-                    # 换凭证失败，本次未调用谷歌 API，不产生日志
+                    # 换凭证失败时优先透传最后一次上游真实错误，避免把 403/429 掩盖成 500
                     log.error("[ANTIGRAVITY] 重试时无可用凭证或令牌")
+                    if last_error_response is not None:
+                        return last_error_response
                     return Response(
                         content=json.dumps({"error": "当前无可用凭证"}),
                         status_code=500,
                         media_type="application/json"
                     )
+                attempt += 1
                 continue  # 重试
 
         except Exception as e:
@@ -1104,6 +1545,7 @@ async def non_stream_request(
                 # 本次上游调用（异常）产生一条日志
                 await _log_result(500, False, error_message=f"异常: {e}")
                 await asyncio.sleep(retry_interval)
+                attempt += 1
                 continue
             else:
                 # 所有重试都失败，返回最后一次的错误（如果有）或500错误
@@ -1146,32 +1588,42 @@ def _is_listable_model(model_id: str) -> bool:
 
 
 def _extract_model_ids_from_raw(data: Dict[str, Any]) -> List[str]:
-    """从上游 fetchAvailableModels 响应字典中提取并过滤模型 ID 列表（含衍生模型）"""
+    """从上游 fetchAvailableModels 响应字典中提取并过滤模型 ID 列表（同时学习真实 model_enum）。"""
     model_ids: List[str] = []
     seen: Set[str] = set()
     raw_models = data.get("models") if isinstance(data, dict) else None
     if isinstance(raw_models, dict):
-        for model_id in raw_models.keys():
+        # 缓存上游通告的真实 MODEL_* 枚举，供 labels.model_enum 使用
+        _cache_model_enums(raw_models)
+
+        for model_id, model_data in raw_models.items():
             if not _is_listable_model(model_id):
+                continue
+            if isinstance(model_data, dict) and (
+                model_data.get("disabled") is True or model_data.get("isInternal") is True
+            ):
                 continue
             if model_id not in seen:
                 seen.add(model_id)
                 model_ids.append(model_id)
 
         # 添加额外的 claude-sonnet-4-6-thinking 模型
-        if "claude-sonnet-4-6" in raw_models and "claude-sonnet-4-6-thinking" not in seen:
+        if "claude-sonnet-4-6" in seen and "claude-sonnet-4-6-thinking" not in seen:
             seen.add("claude-sonnet-4-6-thinking")
             model_ids.append("claude-sonnet-4-6-thinking")
 
         # 添加额外的 claude-opus-4-6 模型
-        if "claude-opus-4-6-thinking" in raw_models and "claude-opus-4-6" not in seen:
+        if "claude-opus-4-6-thinking" in seen and "claude-opus-4-6" not in seen:
             seen.add("claude-opus-4-6")
             model_ids.append("claude-opus-4-6")
 
     return model_ids
 
 
-async def fetch_credential_models(access_token: str) -> Optional[List[str]]:
+async def fetch_credential_models(
+    access_token: str,
+    project_id: str = "",
+) -> Optional[List[str]]:
     """
     获取单个凭证支持的模型 ID 列表（经过白名单过滤并补全衍生模型）。
 
@@ -1182,10 +1634,12 @@ async def fetch_credential_models(access_token: str) -> Optional[List[str]]:
         return None
 
     headers = build_antigravity_headers(access_token, model_name="agent")
+    clean_pid = normalize_project_id(project_id)
+    payload: Dict[str, Any] = {"project": clean_pid} if clean_pid else {}
     try:
         response = await post_async(
             url=f"{await get_antigravity_api_url()}/v1internal:fetchAvailableModels",
-            json={},
+            json=payload,
             headers=headers,
             timeout=20.0,
         )
@@ -1230,7 +1684,10 @@ async def refresh_credential_models(
     if not access_token:
         return None
 
-    models = await fetch_credential_models(access_token)
+    models = await fetch_credential_models(
+        access_token,
+        project_id=credential_data.get("project_id", ""),
+    )
     if models is not None:
         await update_credential_state(email, {"supported_models": models})
         log.info(f"[ANTIGRAVITY] 已更新凭证 {email} 支持的模型列表 ({len(models)} 个)")
@@ -1423,16 +1880,21 @@ def _normalize_quota_groups(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     return quota_groups
 
 
-async def _fetch_5h_buckets_from_models(access_token: str) -> Dict[str, Dict[str, Any]]:
+async def _fetch_5h_buckets_from_models(
+    access_token: str,
+    project_id: str = "",
+) -> Dict[str, Dict[str, Any]]:
     """
     兜底查询 fetchAvailableModels 的模型级 quotaInfo，提取 5 小时短周期窗口额度。
     仅当 retrieveUserQuotaSummary 未返回 5h 桶时调用，避免额外请求开销。
     """
     headers = build_antigravity_headers(access_token, model_name="agent")
+    clean_pid = normalize_project_id(project_id)
+    req_payload: Dict[str, Any] = {"project": clean_pid} if clean_pid else {}
     try:
         response = await post_async(
             url=f"{await get_antigravity_api_url()}/v1internal:fetchAvailableModels",
-            json={},
+            json=req_payload,
             headers=headers,
             timeout=15.0,
         )
@@ -1446,6 +1908,7 @@ async def _fetch_5h_buckets_from_models(access_token: str) -> Dict[str, Dict[str
         raw_models = data.get("models") if isinstance(data, dict) else None
         if not isinstance(raw_models, dict):
             return {}
+        _cache_model_enums(raw_models)
 
         now = datetime.now(timezone.utc)
         candidates: Dict[str, Dict[str, Any]] = {}
@@ -1540,11 +2003,12 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
     headers = build_antigravity_headers(access_token, model_name="agent")
 
     url = f"{await get_antigravity_api_url()}/v1internal:retrieveUserQuotaSummary"
+    clean_project_id = normalize_project_id(project_id)
     payload: Dict[str, Any] = {}
-    if project_id:
-        payload["project"] = project_id
+    if clean_project_id:
+        payload["project"] = clean_project_id
 
-    log.info(f"[ANTIGRAVITY QUOTA] fetch_quota_info: project={project_id}, url={url}")
+    log.info(f"[ANTIGRAVITY QUOTA] fetch_quota_info: project={clean_project_id}, url={url}")
 
     try:
         response = await post_async(
@@ -1573,7 +2037,7 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
         )
         source = "retrieveUserQuotaSummary"
         if not has_5h_bucket:
-            fallback_5h = await _fetch_5h_buckets_from_models(access_token)
+            fallback_5h = await _fetch_5h_buckets_from_models(access_token, clean_project_id)
             if fallback_5h:
                 merged_any = False
                 if quota_groups:

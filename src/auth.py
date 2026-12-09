@@ -24,6 +24,7 @@ from .google_oauth_api import (
     Flow,
     fetch_project_id_and_tier,
     get_user_email,
+    normalize_project_id,
 )
 from .storage.database import get_database
 from .utils import (
@@ -97,7 +98,7 @@ def _patch_oauthlib_validation():
 # 全局状态管理 - 严格限制大小
 auth_flows = {}  # 存储进行中的认证流程
 MAX_AUTH_FLOWS = 20  # 严格限制最大认证流程数
-DEFAULT_PROJECT_ID = "aicode-consumers"  # 获取不到 project_id 时的回退值
+DEFAULT_PROJECT_ID = ""  # 不再使用无效的 aicode-consumers 占位符
 
 
 def cleanup_auth_flows_for_memory():
@@ -365,7 +366,7 @@ async def _save_antigravity_credential(
         log.error("Antigravity OAuth认证失败：无法获取邮箱")
         return {"success": False, "error": "无法获取账户邮箱，认证失败"}
 
-    # 自动获取 project_id / tier
+    # 自动获取 project_id / tier（支持 2-pass loadCodeAssist + 新号 onboardUser）
     log.info("Antigravity模式：从API获取project_id/tier...")
     antigravity_url = await get_antigravity_api_url()
     project_id, subscription_tier = await fetch_project_id_and_tier(
@@ -373,11 +374,11 @@ async def _save_antigravity_credential(
         ANTIGRAVITY_USER_AGENT,
         antigravity_url
     )
+    project_id = normalize_project_id(project_id)
     if project_id:
         log.info(f"成功从API获取project_id: {project_id}, tier: {subscription_tier}")
     else:
-        project_id = DEFAULT_PROJECT_ID
-        log.warning(f"无法从API获取project_id，使用默认project_id: {project_id}")
+        log.warning("未能从API获取有效project_id（账号可能未完成激活或上游返回异常），将保存空值待后续自动发现")
 
     # tier 获取失败时兜底为 free（避免 None 入库）
     if not subscription_tier:
@@ -387,7 +388,9 @@ async def _save_antigravity_credential(
     # 自动获取该凭证支持的模型列表
     supported_models = []
     try:
-        fetched_models = await fetch_credential_models(credentials.access_token)
+        fetched_models = await fetch_credential_models(
+            credentials.access_token, project_id=project_id
+        )
         if fetched_models is not None:
             supported_models = fetched_models
             log.info(f"成功获取凭证 {email} 支持的模型列表 ({len(supported_models)} 个)")
