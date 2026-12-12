@@ -1,4 +1,4 @@
-full_hash=9c8ee472e55a48872af0eec5297a1b93a9568867
-short_hash=9c8ee47
-message=fix: 对齐 Antigravity Hub 2.37.0 协议修复新凭证 403 与老凭证 500
-date=2026-12-09 16:45:04 +0800
+full_hash=166bdee4fa12a15b97e4cd4dac4c0f9e8e7776e2
+short_hash=166bdee
+message=fix: 修复企业/Workspace 账号误过滤 aicode-consumers 导致的 403 (#3501) 并兼容 CPA 凭证导入
+date=2026-12-12 16:53:29 +0800
