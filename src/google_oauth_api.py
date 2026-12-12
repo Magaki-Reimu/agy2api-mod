@@ -27,12 +27,14 @@ from src.utils import (
     ANTIGRAVITY_USER_AGENT,
 )
 
-# 占位符 / 非真实 GCP project_id 集合（不可发往上游或视为有效 project_id）
+# 本地工作区占位符 / 非真实上游 project_id 集合（不可发往上游或视为有效 project_id）
+# 严格对齐 CLIProxyAPI v8.1.18 IsLocalAntigravityProjectID：仅拦截这 3 个本地占位符；
+# aicode-consumers 是 Google loadCodeAssist/onboardUser 对 Workspace / 共享托管账号真实下发的
+# cloudaicompanionProject，必须放行。
 _PLACEHOLDER_PROJECT_IDS = frozenset({
     "outside-of-project",
     "default-cli-project",
     "agy-sobi-project",
-    "aicode-consumers",
 })
 
 _ONBOARD_POLL_INTERVAL_SECONDS = 1.0
@@ -62,6 +64,22 @@ def normalize_project_id(raw: Any) -> str:
 def is_valid_project_id(raw: Any) -> bool:
     """判断 project_id 是否为真实有效的 GCP project_id（非空且非占位符）。"""
     return bool(normalize_project_id(raw))
+
+
+def map_subscription_tier(raw_tier: Any) -> Optional[str]:
+    """将 loadCodeAssist 或 CPA 凭证中的 raw tier（如 g1-pro-tier/free-tier）映射为统一 tier（free/pro/ultra）。"""
+    if not isinstance(raw_tier, str):
+        return None
+    lowered = raw_tier.strip().lower()
+    if not lowered:
+        return None
+    if "ultra" in lowered:
+        return "ultra"
+    if "pro" in lowered:
+        return "pro"
+    if "free" in lowered:
+        return "free"
+    return "free"
 
 
 class TokenError(Exception):
@@ -170,18 +188,21 @@ class Credentials:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Credentials":
         """从字典创建凭证"""
-        # 处理过期时间
+        # 处理过期时间（兼容 gcli2api 的 expiry 与 CLIProxyAPI 的 expired）
         expires_at = None
-        if "expiry" in data and data["expiry"]:
+        expiry_str = data.get("expiry") or data.get("expired")
+        if expiry_str:
             try:
-                expiry_str = data["expiry"]
                 if isinstance(expiry_str, str):
-                    if expiry_str.endswith("Z"):
-                        expires_at = datetime.fromisoformat(expiry_str.replace("Z", "+00:00"))
-                    elif "+" in expiry_str:
-                        expires_at = datetime.fromisoformat(expiry_str)
-                    else:
-                        expires_at = datetime.fromisoformat(expiry_str).replace(tzinfo=timezone.utc)
+                    normalized_expiry = (
+                        f"{expiry_str[:-1]}+00:00"
+                        if expiry_str.endswith("Z")
+                        else expiry_str
+                    )
+                    parsed_dt = datetime.fromisoformat(normalized_expiry)
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                    expires_at = parsed_dt
             except ValueError:
                 log.warning(f"无法解析过期时间: {expiry_str}")
 
@@ -707,7 +728,7 @@ async def fetch_project_id_and_tier(
 
     Returns:
         (project_id, subscription_tier)
-        project_id 获取失败时返回 None（不再伪造无效的 aicode-consumers 占位符）
+        project_id 获取失败时返回 None（不自行伪造默认 project_id，但保留上游真实返回的 aicode-consumers 等项目 ID）
         subscription_tier 可能是 "free", "pro", "ultra" 或 None
     """
     normalized_base = normalize_antigravity_api_url(api_base_url)
@@ -717,19 +738,6 @@ async def fetch_project_id_and_tier(
         "Content-Type": "application/json",
         "Accept-Encoding": "gzip",
     }
-
-    def _map_raw_tier(raw_tier: Optional[str]) -> Optional[str]:
-        """将 loadCodeAssist 返回的 raw tier 按关键词映射为统一 tier。"""
-        if not raw_tier:
-            return None
-        lowered = raw_tier.lower()
-        if "ultra" in lowered:
-            return "ultra"
-        if "pro" in lowered:
-            return "pro"
-        if "free" in lowered:
-            return "free"
-        return "free"
 
     project_id: Optional[str] = None
     paid_tier_raw: Optional[str] = None
@@ -783,7 +791,7 @@ async def fetch_project_id_and_tier(
         log.warning(f"[fetch_project_id_and_tier] loadCodeAssist failed: {type(e).__name__}: {e}")
 
     raw_tier = paid_tier_raw or current_tier_raw
-    subscription_tier = _map_raw_tier(raw_tier)
+    subscription_tier = map_subscription_tier(raw_tier)
     if raw_tier:
         log.info(
             f"[fetch_project_id_and_tier] Resolved project_id={project_id}, "

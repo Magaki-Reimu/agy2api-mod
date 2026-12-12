@@ -150,7 +150,7 @@ async def _ensure_credential_project_id(
     email: str,
     credential_data: Dict[str, Any],
 ) -> str:
-    """确保凭证具备有效的真实 project_id；若缺失或为旧占位符（如 aicode-consumers），自动拉取并回写数据库。"""
+    """确保凭证具备有效的上游 project_id；若缺失或为本地占位符，自动拉取并回写数据库。"""
     existing = normalize_project_id(credential_data.get("project_id"))
     if existing:
         return existing
@@ -1684,9 +1684,10 @@ async def refresh_credential_models(
     if not access_token:
         return None
 
+    project_id = await _ensure_credential_project_id(email, credential_data)
     models = await fetch_credential_models(
         access_token,
-        project_id=credential_data.get("project_id", ""),
+        project_id=project_id,
     )
     if models is not None:
         await update_credential_state(email, {"supported_models": models})

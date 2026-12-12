@@ -235,19 +235,19 @@ async def should_refresh_token(credential_data: Dict[str, Any]) -> bool:
     if not access_token:
         return True
 
-    expiry_str = credential_data.get("expiry")
+    expiry_str = credential_data.get("expiry") or credential_data.get("expired")
     if not expiry_str:
         return True
 
     try:
         if not isinstance(expiry_str, str):
             return True
-        if "+" in expiry_str:
-            expiry = datetime.fromisoformat(expiry_str)
-        elif expiry_str.endswith("Z"):
-            expiry = datetime.fromisoformat(expiry_str.replace("Z", "+00:00"))
-        else:
-            expiry = datetime.fromisoformat(expiry_str)
+        normalized_expiry = (
+            f"{expiry_str[:-1]}+00:00"
+            if expiry_str.endswith("Z")
+            else expiry_str
+        )
+        expiry = datetime.fromisoformat(normalized_expiry)
 
         if expiry.tzinfo is None:
             expiry = expiry.replace(tzinfo=timezone.utc)

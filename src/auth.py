@@ -98,7 +98,7 @@ def _patch_oauthlib_validation():
 # 全局状态管理 - 严格限制大小
 auth_flows = {}  # 存储进行中的认证流程
 MAX_AUTH_FLOWS = 20  # 严格限制最大认证流程数
-DEFAULT_PROJECT_ID = ""  # 不再使用无效的 aicode-consumers 占位符
+DEFAULT_PROJECT_ID = ""  # 获取失败时不伪造默认 project_id（上游真实返回 aicode-consumers 时正常保留）
 
 
 def cleanup_auth_flows_for_memory():

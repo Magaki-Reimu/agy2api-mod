@@ -43,6 +43,7 @@ from src.google_oauth_api import (
     Credentials,
     fetch_project_id_and_tier,
     get_user_email,
+    map_subscription_tier,
     normalize_project_id,
 )
 from config import get_antigravity_api_url
@@ -72,11 +73,18 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
             return {"status": "error", "message": "缺少 refresh_token"}
 
         email = (data.get("email") or "").strip().lower() or None
-        tier = (data.get("tier") or "").strip().lower() or None
-        # 过滤旧版本写入的占位符（如 aicode-consumers），强制触发真实 project_id 发现
+        raw_tier = (
+            data.get("tier")
+            or data.get("paid_tier")
+            or data.get("current_tier")
+            or ""
+        )
+        tier = map_subscription_tier(str(raw_tier)) if str(raw_tier).strip() else None
+        # 过滤本地工作区占位符（outside-of-project / default-cli-project / agy-sobi-project），
+        # 保留 Google 上游真实下发的 project_id（含 aicode-consumers）
         project_id = normalize_project_id(data.get("project_id")) or None
         access_token = (str(data.get("access_token") or "")).strip()
-        expiry = (str(data.get("expiry") or "")).strip()
+        expiry = (str(data.get("expiry") or data.get("expired") or "")).strip()
 
         # 提供了未过期的 access_token 时直接复用（跳过刷新，避免批量导入触发 OAuth 限流）
         creds = None
@@ -132,7 +140,7 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
             except Exception as e:
                 log.warning(f"自动获取 project_id/tier 失败: {e}")
 
-        # 不再写入伪造占位符 aicode-consumers；获取失败时留空并在运行时自动重试发现
+        # 获取失败时不伪造默认 project_id，留空并在后续检验/调用时自动重试发现
         project_id = normalize_project_id(project_id)
         if not project_id:
             log.warning(f"导入凭证 {email}: project_id 获取失败，留空待后续检验/调用时自动发现")
@@ -470,7 +478,7 @@ async def _verify_single_credential(email: str) -> Dict[str, Any]:
             project_id = preserved_pid
             log.warning(f"校验凭证 {email}: project_id 重新拉取失败，保留已有有效值 {project_id}")
         else:
-            log.warning(f"校验凭证 {email}: project_id 获取失败（不再写入伪造占位符 aicode-consumers）")
+            log.warning(f"校验凭证 {email}: project_id 获取失败（未写入伪造占位符）")
 
     # tier 获取失败时保留数据库原值，不覆盖为 None
     if not subscription_tier:
@@ -900,7 +908,28 @@ async def get_credential_quota(
         if not access_token:
             raise HTTPException(status_code=400, detail="凭证中没有访问令牌")
 
-        quota_info = await fetch_quota_info(access_token, credential_data.get("project_id", ""))
+        project_id = normalize_project_id(credential_data.get("project_id"))
+        if not project_id:
+            try:
+                api_base_url = await get_antigravity_api_url()
+                discovered_pid, discovered_tier = await fetch_project_id_and_tier(
+                    access_token=access_token,
+                    user_agent=ANTIGRAVITY_USER_AGENT,
+                    api_base_url=api_base_url,
+                )
+                project_id = normalize_project_id(discovered_pid)
+                if project_id:
+                    credential_data["project_id"] = project_id
+                    await database.store_credential(email, credential_data)
+                    state_patch: Dict[str, Any] = {"project_id": project_id}
+                    if discovered_tier:
+                        state_patch["tier"] = discovered_tier
+                    await database.update_credential_state(email, state_patch)
+                    log.info(f"查询额度时已为凭证 {email} 自动补齐 project_id: {project_id}")
+            except Exception as e:
+                log.warning(f"查询额度 {email} 自动补齐 project_id 失败: {e}")
+
+        quota_info = await fetch_quota_info(access_token, project_id)
 
         if quota_info.get("success"):
             result = {
